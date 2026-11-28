@@ -23,7 +23,7 @@ use crate::{
         cpal_registry,
         cpal_stream_receiver::{AudioInput, InputStats, start_input},
         mixer::format_audio_interval,
-        output::{AudioOutput, start_output},
+        output::{AudioOutput, run_output_owner, start_output},
         stream_errors,
     },
     managed_peer::{ConnectionStatus, ManagedPeer},
@@ -290,12 +290,16 @@ fn manage_peers(
         source,
         stats: input_stats,
     } = start_input(audio_config);
-    let hub = Arc::new(AudioInputHub::from_chunk_source(
-        source,
-        audio_config,
-        rebuild_opus_encoder,
-    ));
-    let output = start_output(audio_config);
+    let (hub, hub_task) =
+        AudioInputHub::from_chunk_source(source, audio_config, rebuild_opus_encoder);
+    // Temporary: the pump has no supervising owner yet; the audio service
+    // (next chunk) takes it. Detached until then.
+    tokio::spawn(hub_task);
+    let hub = Arc::new(hub);
+    let (output, owner) = start_output(audio_config);
+    // Temporary: likewise for the mixer owner; owned by the audio service
+    // from the next chunk on.
+    tokio::spawn(run_output_owner(owner));
     log::info!(
         "Audio started: host={} pipeline=({}ch {}Hz frames={})",
         cpal_registry::shared_host().id().name(),

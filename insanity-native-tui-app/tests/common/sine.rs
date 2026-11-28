@@ -97,7 +97,10 @@ where
     let resampled = RubatoResampler::new(source, audio_config.sample_rate(), audio_config.frames());
     let chunked = SampleChunker::new(resampled, audio_config.frames());
     let paced = Paced::new(chunked, audio_config.chunk_period());
-    AudioInputHub::from_chunk_source(paced, audio_config, rebuild_opus_encoder)
+    let (hub, pump) = AudioInputHub::from_chunk_source(paced, audio_config, rebuild_opus_encoder);
+    // Tests supervise their own runtime; the pump lives until the test ends.
+    tokio::spawn(pump);
+    hub
 }
 
 pub fn new_no_device_mixer() -> AppMixer {
