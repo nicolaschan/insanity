@@ -1,13 +1,20 @@
 use insanity_core::user_input_event::{DenoiseSelection, UserInputEvent};
-use insanity_tui_adapter::{AppEvent, Peer, PeerState, start_tui, stop_tui};
+use insanity_tui_adapter::{AppEvent, Peer, PeerState, TuiServiceConfig, run_tui_service};
 use std::{collections::BTreeMap, error::Error};
+use tokio_util::sync::CancellationToken;
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
-    let (sender, mut user_action_receiver, handle) = start_tui().await?;
-    sender
-        .send(AppEvent::SetOwnDisplayName("alvin".to_string()))
-        .unwrap();
+    let token = CancellationToken::new();
+    let signal_token = token.clone();
+    tokio::spawn(async move {
+        tokio::signal::ctrl_c().await.ok();
+        signal_token.cancel();
+    });
+
+    let (user_action_tx, mut user_action_rx) = tokio::sync::mpsc::unbounded_channel();
+    let (app_event_tx, app_event_rx) = tokio::sync::mpsc::unbounded_channel();
+
     let mut peers = BTreeMap::new();
     peers.insert(
         "francis",
@@ -51,57 +58,50 @@ async fn main() -> Result<(), Box<dyn Error>> {
     );
 
     for peer in peers.values() {
-        sender.send(AppEvent::AddPeer(peer.clone())).unwrap();
+        app_event_tx.send(AppEvent::AddPeer(peer.clone()))?;
     }
 
+    let echo_tx = app_event_tx.clone();
     tokio::spawn(async move {
-        while let Some(event) = user_action_receiver.recv().await {
-            match event {
+        while let Some(event) = user_action_rx.recv().await {
+            let _ = match event {
                 UserInputEvent::SetDenoise(peer_id, selection) => {
-                    sender
-                        .send(AppEvent::SetPeerDenoise(peer_id, selection))
-                        .unwrap();
+                    echo_tx.send(AppEvent::SetPeerDenoise(peer_id, selection))
                 }
-                UserInputEvent::DisablePeer(peer_id) => {
-                    sender
-                        .send(AppEvent::AddPeer(
-                            peers
-                                .get(&peer_id.as_str())
-                                .unwrap()
-                                .clone()
-                                .with_state(PeerState::Disabled),
-                        ))
-                        .unwrap();
-                }
-                UserInputEvent::EnablePeer(peer_id) => {
-                    sender
-                        .send(AppEvent::AddPeer(
-                            peers
-                                .get(&peer_id.as_str())
-                                .unwrap()
-                                .clone()
-                                .with_state(PeerState::Disconnected),
-                        ))
-                        .unwrap();
-                }
+                UserInputEvent::DisablePeer(peer_id) => echo_tx.send(AppEvent::AddPeer(
+                    peers
+                        .get(&peer_id.as_str())
+                        .unwrap()
+                        .clone()
+                        .with_state(PeerState::Disabled),
+                )),
+                UserInputEvent::EnablePeer(peer_id) => echo_tx.send(AppEvent::AddPeer(
+                    peers
+                        .get(&peer_id.as_str())
+                        .unwrap()
+                        .clone()
+                        .with_state(PeerState::Disconnected),
+                )),
                 UserInputEvent::SetVolume(peer_id, volume) => {
-                    sender
-                        .send(AppEvent::SetPeerVolume(peer_id, volume))
-                        .unwrap();
+                    echo_tx.send(AppEvent::SetPeerVolume(peer_id, volume))
                 }
                 UserInputEvent::SetSpeakerVolume(volume) => {
-                    sender.send(AppEvent::SetSpeakerVolume(volume)).unwrap();
+                    echo_tx.send(AppEvent::SetSpeakerVolume(volume))
                 }
                 UserInputEvent::SetMicVolume(volume) => {
-                    sender.send(AppEvent::SetMicVolume(volume)).unwrap();
+                    echo_tx.send(AppEvent::SetMicVolume(volume))
                 }
-                UserInputEvent::SendMessage(_message) => {}
-                UserInputEvent::SetMuteSelf(muted) => {
-                    sender.send(AppEvent::MuteSelf(muted)).unwrap();
-                }
-            }
+                UserInputEvent::SendMessage(_message) => Ok(()),
+                UserInputEvent::SetMuteSelf(muted) => echo_tx.send(AppEvent::MuteSelf(muted)),
+            };
         }
     });
-    stop_tui(handle).await?;
+
+    let config = TuiServiceConfig {
+        servers: vec!["https://demo.example".to_string()],
+        room: Some("demo".to_string()),
+        display_name: Some("demo-user".to_string()),
+    };
+    run_tui_service(token, config, user_action_tx, (app_event_tx, app_event_rx)).await?;
     Ok(())
 }
