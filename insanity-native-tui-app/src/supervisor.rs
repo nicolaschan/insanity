@@ -55,6 +55,19 @@ pub async fn supervise_children(
     cause
 }
 
+/// Runs a never-returning service future until cancellation and reports success
+pub async fn run_with_cancellation(
+    future: impl std::future::Future<Output = ()> + Send + 'static,
+    token: CancellationToken,
+) -> anyhow::Result<()> {
+    tokio::select! {
+        biased;
+        _ = future => {}
+        _ = token.cancelled() => {}
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -9,6 +9,7 @@ pub mod denoise;
 pub mod hub;
 pub mod mixer;
 pub(crate) mod output;
+pub mod service;
 pub(crate) mod stream_errors;
 
 /// Lock a mutex, recovering from poisoning with an error log instead of
