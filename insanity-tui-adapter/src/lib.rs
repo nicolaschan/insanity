@@ -634,7 +634,7 @@ fn flush_pending(app: &mut App, pending: &mut Vec<AppEvent>) -> bool {
     dirty
 }
 
-pub async fn handle_input(sender: UnboundedSender<AppEvent>) -> JoinHandle<()> {
+pub fn handle_input(sender: UnboundedSender<AppEvent>) -> JoinHandle<()> {
     tokio::task::spawn_blocking(move || {
         loop {
             match event::read().unwrap() {
@@ -802,7 +802,7 @@ pub async fn run_tui_service(
     }
 
     // Detached input thread
-    let _input_handle = handle_input(app_event_sender.clone()).await;
+    let _input_handle = handle_input(app_event_sender.clone());
 
     let shutdown: anyhow::Result<DefaultTerminal> = tokio::select! {
         biased;
