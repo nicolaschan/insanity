@@ -1,3 +1,4 @@
+use anyhow::Context;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::{
     execute,
@@ -8,7 +9,7 @@ use ratatui::{DefaultTerminal, Terminal, backend::Backend, backend::CrosstermBac
 use std::collections::BTreeMap;
 use std::{error::Error, io};
 use tokio::{
-    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    sync::mpsc::{UnboundedReceiver, UnboundedSender},
     task::JoinHandle,
 };
 use tokio_util::sync::CancellationToken;
@@ -574,17 +575,6 @@ impl App {
     }
 }
 
-pub async fn get_sender(
-    app: App,
-    terminal: DefaultTerminal,
-) -> (UnboundedSender<AppEvent>, JoinHandle<DefaultTerminal>) {
-    let (sender, receiver): (UnboundedSender<AppEvent>, UnboundedReceiver<AppEvent>) =
-        unbounded_channel();
-    let handle = tokio::spawn(run_render_loop(app, terminal, receiver));
-    sender.send(AppEvent::Nothing).unwrap();
-    (sender, handle)
-}
-
 /// Render loop owned by the TUI service. Exits with the terminal when the
 /// UI requests exit (`Kill`) or when all event senders are dropped.
 async fn run_render_loop(
@@ -727,34 +717,6 @@ pub async fn handle_input(sender: UnboundedSender<AppEvent>) -> JoinHandle<()> {
     })
 }
 
-pub async fn start_tui() -> Result<
-    (
-        UnboundedSender<AppEvent>,
-        UnboundedReceiver<UserInputEvent>,
-        JoinHandle<DefaultTerminal>,
-    ),
-    Box<dyn Error>,
-> {
-    enable_raw_mode()?;
-    let mut stdout = std::io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
-
-    let (app_user_action_sender, app_user_action_receiver) = unbounded_channel();
-
-    let app = App::new(app_user_action_sender);
-    let (app_event_sender, handle) = get_sender(app, terminal).await;
-    handle_input(app_event_sender.clone()).await;
-    Ok((app_event_sender, app_user_action_receiver, handle))
-}
-
-pub async fn stop_tui(handle: JoinHandle<DefaultTerminal>) -> Result<(), Box<dyn Error>> {
-    let terminal = handle.await.unwrap();
-    restore_terminal(terminal)
-}
-
 pub fn restore_terminal(mut terminal: DefaultTerminal) -> Result<(), Box<dyn Error>> {
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
@@ -812,35 +774,31 @@ pub async fn run_tui_service(
 ) -> anyhow::Result<()> {
     let mut guard = TerminalGuard::arm();
 
-    enable_raw_mode().map_err(|e| anyhow::anyhow!("failed to enable raw mode: {e}"))?;
+    enable_raw_mode().context("failed to enable raw mode")?;
     let mut stdout = io::stdout();
-    execute!(stdout, EnterAlternateScreen)
-        .map_err(|e| anyhow::anyhow!("failed to enter alternate screen: {e}"))?;
+    execute!(stdout, EnterAlternateScreen).context("failed to enter alternate screen")?;
     let backend = CrosstermBackend::new(stdout);
-    let mut terminal =
-        Terminal::new(backend).map_err(|e| anyhow::anyhow!("failed to create terminal: {e}"))?;
-    terminal
-        .clear()
-        .map_err(|e| anyhow::anyhow!("failed to clear terminal: {e}"))?;
+    let mut terminal = Terminal::new(backend).context("failed to create terminal")?;
+    terminal.clear().context("failed to clear terminal")?;
 
     let (app_event_sender, app_event_rx) = app_events;
     let app = App::new(user_action_tx);
     let mut render_handle = tokio::spawn(run_render_loop(app, terminal, app_event_rx));
     app_event_sender
         .send(AppEvent::Nothing)
-        .map_err(|e| anyhow::anyhow!("failed to kick first render: {e}"))?;
+        .context("failed to kick first render")?;
     app_event_sender
         .send(AppEvent::SetServer(config.servers))
-        .map_err(|e| anyhow::anyhow!("failed to publish server list: {e}"))?;
+        .context("failed to publish server list")?;
     if let Some(room) = config.room {
         app_event_sender
             .send(AppEvent::SetRoom(room))
-            .map_err(|e| anyhow::anyhow!("failed to publish room: {e}"))?;
+            .context("failed to publish room")?;
     }
     if let Some(display_name) = config.display_name {
         app_event_sender
             .send(AppEvent::SetOwnDisplayName(display_name))
-            .map_err(|e| anyhow::anyhow!("failed to publish display name: {e}"))?;
+            .context("failed to publish display name")?;
     }
 
     // Detached input thread
@@ -850,13 +808,13 @@ pub async fn run_tui_service(
         biased;
         render_result = &mut render_handle => {
             token.cancel();
-            render_result.map_err(|error| anyhow::anyhow!("TUI render task failed: {error}"))
+            render_result.context("TUI render task failed")
         }
         _ = token.cancelled() => {
             let _ = app_event_sender.send(AppEvent::Kill);
             (&mut render_handle)
                 .await
-                .map_err(|error| anyhow::anyhow!("TUI render task failed: {error}"))
+                .context("TUI render task failed")
         }
     };
 

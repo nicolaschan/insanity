@@ -55,16 +55,31 @@ pub async fn supervise_children(
     cause
 }
 
-/// Runs a never-returning service future until cancellation and reports success
-pub async fn run_with_cancellation(
+pub enum RunOutcome<T> {
+    Completed(T),
+    Cancelled,
+}
+
+/// Runs `future` until it completes or `token` is cancelled, reporting
+/// which happened.
+pub async fn run_with_cancellation<T>(
+    future: impl std::future::Future<Output = T> + Send,
+    token: CancellationToken,
+) -> RunOutcome<T> {
+    tokio::select! {
+        biased;
+        value = future => RunOutcome::Completed(value),
+        _ = token.cancelled() => RunOutcome::Cancelled,
+    }
+}
+
+/// Runs a future until cancellation or completion and reports success.
+/// Intended for long-lived futures (ones that never complete).
+pub async fn run_until_cancelled(
     future: impl std::future::Future<Output = ()> + Send + 'static,
     token: CancellationToken,
 ) -> anyhow::Result<()> {
-    tokio::select! {
-        biased;
-        _ = future => {}
-        _ = token.cancelled() => {}
-    }
+    let _ = run_with_cancellation(future, token).await;
     Ok(())
 }
 

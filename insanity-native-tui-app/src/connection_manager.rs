@@ -1,45 +1,41 @@
 use std::{
     collections::HashMap,
     net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6},
-    path::PathBuf,
-    sync::Arc,
+    path::{Path, PathBuf},
 };
 
+use anyhow::Context;
 use base64::{Engine, prelude::BASE64_URL_SAFE};
+use bon::bon;
 use insanity_core::user_input_event::{DenoiseSelection, UserInputEvent};
 use insanity_tui_adapter::AppEvent;
 
 use sha2::{Digest, Sha256};
-use veq::{snow_types::SnowKeypair, veq::VeqSocket};
+use veq::{
+    snow_types::SnowKeypair,
+    veq::{ConnectionInfo, VeqSocket},
+};
 
 use std::str::FromStr;
-use tokio::sync::mpsc;
+use tokio::sync::{mpsc, oneshot};
+use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-use crate::audio::hub::AudioInputHub;
 use crate::{
-    audio::{
-        codec::rebuild_opus_encoder,
-        cpal_registry,
-        cpal_stream_receiver::{AudioInput, InputStats, start_input},
-        mixer::format_audio_interval,
-        output::{AudioOutput, run_output_owner, start_output},
-        stream_errors,
-    },
+    audio::service::AudioHandles,
     managed_peer::{ConnectionStatus, ManagedPeer},
+    room_handler,
+    supervisor::{
+        RunOutcome, SHUTDOWN_TIMEOUT, run_until_cancelled, run_with_cancellation,
+        supervise_children,
+    },
 };
-use insanity_core::audio::codec::EncodedChunk;
-use insanity_core::audio::config::AudioPipelineConfig;
-use veq::snow_types::SnowPublicKey;
-
-const AUDIO_METRICS_INTERVAL: std::time::Duration = std::time::Duration::from_secs(10);
 
 use baybridge::{
     client::Actions,
     connectors::{connection::Connection, http::HttpConnection},
 };
-
-use crate::room_handler;
+use veq::snow_types::SnowPublicKey;
 
 const DB_KEY_PRIVATE_KEY: &str = "private_key";
 
@@ -49,107 +45,6 @@ pub struct AugmentedInfo {
     pub display_name: String,
 }
 
-pub struct ConnectionManager {
-    socket: VeqSocket,
-    cancellation_token: CancellationToken,
-    user_action_tx: mpsc::UnboundedSender<UserInputEvent>,
-    _audio_output: Option<AudioOutput>,
-}
-
-#[derive(Clone)]
-struct SharedAudio {
-    hub: Arc<AudioInputHub<EncodedChunk>>,
-    input_stats: Arc<InputStats>,
-    output: AudioOutput,
-}
-
-impl ConnectionManager {
-    pub fn builder(
-        base_dir: PathBuf,
-        listen_port: u16,
-        bridge_servers: Vec<String>,
-        ip_version: IpVersion,
-    ) -> ConnectionManagerBuilder {
-        ConnectionManagerBuilder::new(base_dir, listen_port, bridge_servers, ip_version)
-    }
-
-    pub fn shutdown(&self) {
-        self.cancellation_token.cancel();
-    }
-
-    pub fn send_user_action(&self, action: UserInputEvent) -> anyhow::Result<()> {
-        self.user_action_tx.send(action)?;
-        Ok(())
-    }
-
-    async fn start(
-        &mut self,
-        bridge_servers: Vec<String>,
-        room_name: Option<String>,
-        base_dir: PathBuf,
-        display_name: Option<String>,
-        app_event_tx: Option<mpsc::UnboundedSender<AppEvent>>,
-        user_action_rx: mpsc::UnboundedReceiver<UserInputEvent>,
-    ) -> anyhow::Result<()> {
-        let connection_info = self.socket.connection_info();
-        log::debug!("Connection info: {:?}", connection_info);
-
-        let (conn_info_tx, audio_output) = manage_peers(
-            self.socket.clone(),
-            app_event_tx.clone(),
-            user_action_rx,
-            self.cancellation_token.clone(),
-        );
-        self._audio_output = Some(audio_output);
-
-        if let Some(room_name) = &room_name {
-            log::debug!("Attempting to join room {room_name} on server {bridge_servers:?}.");
-
-            // Start up baybridge connection.
-            let baybridge_datadir = base_dir.join("baybridge");
-            let bridge_server_urls = bridge_servers
-                .iter()
-                .map(|s| url::Url::parse(s))
-                .collect::<Result<Vec<_>, _>>()?;
-            let connections = bridge_server_urls
-                .into_iter()
-                .map(|url| Connection::Http(HttpConnection::new(url)))
-                .collect();
-            let baybridge_config = baybridge::configuration::Configuration::new(
-                baybridge_datadir.clone(),
-                connections,
-            );
-            baybridge_config.init().await?;
-            let action = Actions::new(baybridge_config);
-
-            // Query self and add to UI.
-            if let Some(app_event_tx) = app_event_tx.clone() {
-                let my_public_key = action.whoami().await;
-                let my_public_key_base64 = BASE64_URL_SAFE.encode(my_public_key.as_bytes());
-                if let Err(e) = app_event_tx.send(AppEvent::SetOwnPublicKey(my_public_key_base64)) {
-                    log::debug!("Failed to write own public key to UI: {e}");
-                }
-            }
-
-            // Start connection to room on baybridge.
-            room_handler::start_room_connection(
-                action,
-                room_name,
-                connection_info,
-                display_name,
-                conn_info_tx,
-                app_event_tx.clone(),
-                self.cancellation_token.clone(),
-            )
-            .await?;
-        } else {
-            log::debug!("Not joining any room.");
-        }
-
-        Ok(())
-    }
-}
-
 #[derive(clap::ValueEnum, Clone, Debug, serde::Deserialize)]
 pub enum IpVersion {
     Ipv4,
@@ -157,7 +52,7 @@ pub enum IpVersion {
     Dualstack,
 }
 
-pub struct ConnectionManagerBuilder {
+pub struct ConnectionManager {
     base_dir: PathBuf,
     listen_port: u16,
     bridge_servers: Vec<String>,
@@ -166,259 +61,261 @@ pub struct ConnectionManagerBuilder {
     display_name: Option<String>,
     cancellation_token: Option<CancellationToken>,
     app_event_sender: Option<mpsc::UnboundedSender<AppEvent>>,
+    user_action_channel: Option<(
+        mpsc::UnboundedSender<UserInputEvent>,
+        mpsc::UnboundedReceiver<UserInputEvent>,
+    )>,
+    audio_ready: Option<oneshot::Receiver<AudioHandles>>,
 }
 
-impl ConnectionManagerBuilder {
+#[bon]
+impl ConnectionManager {
+    #[builder]
     pub fn new(
         base_dir: PathBuf,
         listen_port: u16,
         bridge_servers: Vec<String>,
         ip_version: IpVersion,
-    ) -> ConnectionManagerBuilder {
-        ConnectionManagerBuilder {
+        room_name: Option<String>,
+        display_name: Option<String>,
+        cancellation_token: Option<CancellationToken>,
+        app_event_sender: Option<mpsc::UnboundedSender<AppEvent>>,
+        user_action_channel: Option<(
+            mpsc::UnboundedSender<UserInputEvent>,
+            mpsc::UnboundedReceiver<UserInputEvent>,
+        )>,
+        audio_ready: Option<oneshot::Receiver<AudioHandles>>,
+    ) -> Self {
+        Self {
             base_dir,
             listen_port,
             bridge_servers,
             ip_version,
-            room_name: None,
-            display_name: None,
-            cancellation_token: None,
-            app_event_sender: None,
+            room_name,
+            display_name,
+            cancellation_token,
+            app_event_sender,
+            user_action_channel,
+            audio_ready,
         }
     }
 
-    pub fn room(self, room_name: String) -> ConnectionManagerBuilder {
-        ConnectionManagerBuilder {
-            room_name: Some(room_name),
-            ..self
-        }
-    }
+    async fn bind_socket(
+        base_dir: &Path,
+        listen_port: u16,
+        ip_version: IpVersion,
+    ) -> anyhow::Result<VeqSocket> {
+        // Create or open database and get keypair.
+        let db_path = base_dir.join("connection_manager_data.sled");
+        let keypair: SnowKeypair = tokio::task::spawn_blocking(move || {
+            let db = sled::open(db_path)?;
+            get_or_make_keypair(&db)
+        })
+        .await
+        .context("keypair task failed")??;
 
-    pub fn display_name(self, display_name: String) -> ConnectionManagerBuilder {
-        ConnectionManagerBuilder {
-            display_name: Some(display_name),
-            ..self
-        }
-    }
-
-    pub fn cancellation_token(
-        self,
-        cancellation_token: CancellationToken,
-    ) -> ConnectionManagerBuilder {
-        ConnectionManagerBuilder {
-            cancellation_token: Some(cancellation_token),
-            ..self
-        }
-    }
-
-    pub fn app_event_sender(
-        self,
-        app_event_sender: mpsc::UnboundedSender<AppEvent>,
-    ) -> ConnectionManagerBuilder {
-        ConnectionManagerBuilder {
-            app_event_sender: Some(app_event_sender),
-            ..self
-        }
-    }
-
-    /// Creates the local socket, uploads connection info, and begins searching for connections.
-    pub async fn start(self) -> anyhow::Result<ConnectionManager> {
-        let cancellation_token = self.cancellation_token.unwrap_or_default();
-
-        // Create or open connection manager database.
-        let sled_path = self.base_dir.join("connection_manager_data.sled");
-        let db = sled::open(sled_path)?;
-
-        // Create local socket.
-        let keypair: SnowKeypair = get_or_make_keypair(&db)?;
-
-        let socket = match self.ip_version {
+        match ip_version {
             IpVersion::Ipv4 => {
-                let v4_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, self.listen_port);
-                VeqSocket::bind_with_keypair(&v4_addr.to_string(), keypair).await?
+                let v4_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, listen_port);
+                VeqSocket::bind_with_keypair(&v4_addr.to_string(), keypair).await
             }
             IpVersion::Ipv6 => {
-                let v6_addr = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, self.listen_port, 0, 0);
-                VeqSocket::bind_with_keypair(&v6_addr.to_string(), keypair).await?
+                let v6_addr = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, listen_port, 0, 0);
+                VeqSocket::bind_with_keypair(&v6_addr.to_string(), keypair).await
             }
             IpVersion::Dualstack => {
-                let v4_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, self.listen_port);
+                let v4_addr = SocketAddrV4::new(Ipv4Addr::UNSPECIFIED, listen_port);
                 // TODO: maybe have a better way for specifying both ipv4 and ipv6 listen ports simultaneously.
-                let ipv6_listen_port = if self.listen_port == 0 {
-                    0
-                } else {
-                    self.listen_port + 1
-                };
+                let ipv6_listen_port = if listen_port == 0 { 0 } else { listen_port + 1 };
                 let v6_addr = SocketAddrV6::new(Ipv6Addr::UNSPECIFIED, ipv6_listen_port, 0, 0);
-                VeqSocket::dualstack_with_keypair(v4_addr, v6_addr, keypair).await?
+                VeqSocket::dualstack_with_keypair(v4_addr, v6_addr, keypair).await
+            }
+        }
+    }
+
+    async fn get_audio_handles(
+        audio_ready: Option<oneshot::Receiver<AudioHandles>>,
+    ) -> anyhow::Result<AudioHandles> {
+        match audio_ready {
+            Some(ready) => ready
+                .await
+                .map_err(|_| anyhow::anyhow!("audio service ended before publishing handles")),
+            None => anyhow::bail!("no audio service wired"),
+        }
+    }
+
+    async fn join_room(
+        &self,
+        room_name: &str,
+        connection_info: ConnectionInfo,
+        conn_info_tx: mpsc::UnboundedSender<AugmentedInfo>,
+        token: CancellationToken,
+    ) -> anyhow::Result<room_handler::RoomPoller> {
+        log::debug!(
+            "Attempting to join room {room_name} on server {:?}.",
+            self.bridge_servers
+        );
+
+        // Start up baybridge connection.
+        let baybridge_datadir = self.base_dir.join("baybridge");
+        let bridge_server_urls = self
+            .bridge_servers
+            .iter()
+            .map(|s| url::Url::parse(s))
+            .collect::<Result<Vec<_>, _>>()?;
+        let connections = bridge_server_urls
+            .into_iter()
+            .map(|url| Connection::Http(HttpConnection::new(url)))
+            .collect();
+        let baybridge_config =
+            baybridge::configuration::Configuration::new(baybridge_datadir.clone(), connections);
+        baybridge_config.init().await?;
+
+        let action = Actions::new(baybridge_config);
+
+        // Query self and add to UI.
+        if let Some(app_event_tx) = self.app_event_sender.clone() {
+            let my_public_key = action.whoami().await;
+            let my_public_key_base64 = BASE64_URL_SAFE.encode(my_public_key.as_bytes());
+            if let Err(e) = app_event_tx.send(AppEvent::SetOwnPublicKey(my_public_key_base64)) {
+                log::debug!("Failed to write own public key to UI: {e}");
+            }
+        }
+
+        room_handler::construct_room_poller(
+            action,
+            room_name,
+            connection_info,
+            self.display_name.clone(),
+            conn_info_tx,
+            self.app_event_sender.clone(),
+            token,
+        )
+        .await
+    }
+
+    async fn startup(
+        mut self,
+        token: CancellationToken,
+    ) -> anyhow::Result<(
+        VeqSocket,
+        AudioHandles,
+        mpsc::UnboundedReceiver<AugmentedInfo>,
+        mpsc::UnboundedReceiver<UserInputEvent>,
+        Option<room_handler::RoomPoller>,
+        Option<mpsc::UnboundedSender<AppEvent>>,
+    )> {
+        let (socket, audio) = tokio::try_join!(
+            Self::bind_socket(&self.base_dir, self.listen_port, self.ip_version.clone()),
+            Self::get_audio_handles(self.audio_ready.take()),
+        )?;
+
+        let connection_info = socket.connection_info();
+        log::debug!("Connection info: {:?}", connection_info);
+
+        let (conn_info_tx, conn_info_rx) = mpsc::unbounded_channel::<AugmentedInfo>();
+
+        let room = match &self.room_name {
+            Some(room_name) => Some(
+                self.join_room(room_name, connection_info, conn_info_tx, token.clone())
+                    .await?,
+            ),
+            None => {
+                log::debug!("Not joining any room.");
+                None
             }
         };
 
-        let (user_action_tx, user_action_rx) = mpsc::unbounded_channel();
-        let mut connection_manager = ConnectionManager {
+        let (_, user_action_rx) = self
+            .user_action_channel
+            .take()
+            .unwrap_or_else(mpsc::unbounded_channel);
+
+        anyhow::Ok((
             socket,
-            cancellation_token,
-            user_action_tx,
-            _audio_output: None,
-        };
-        connection_manager
-            .start(
-                self.bridge_servers,
-                self.room_name,
-                self.base_dir,
-                self.display_name,
-                self.app_event_sender,
+            audio,
+            conn_info_rx,
+            user_action_rx,
+            room,
+            self.app_event_sender,
+        ))
+    }
+
+    /// Long-lived connection service
+    pub async fn run(self) -> anyhow::Result<()> {
+        let token = self.cancellation_token.clone().unwrap_or_default();
+
+        let (socket, audio, conn_info_rx, user_action_rx, room, app_event_tx) =
+            match run_with_cancellation(self.startup(token.clone()), token.clone()).await {
+                RunOutcome::Completed(Ok(parts)) => parts,
+                RunOutcome::Completed(Err(error)) => {
+                    token.cancel();
+                    return Err(error);
+                }
+                RunOutcome::Cancelled => return Ok(()),
+            };
+
+        let mut children: JoinSet<anyhow::Result<()>> = JoinSet::new();
+        children.spawn(run_until_cancelled(
+            run_peer_loop(
+                socket.clone(),
+                conn_info_rx,
                 user_action_rx,
-            )
-            .await?;
-        Ok(connection_manager)
+                app_event_tx,
+                audio,
+            ),
+            token.clone(),
+        ));
+        if let Some(poller) = room {
+            children.spawn(run_until_cancelled(poller.run(), token.clone()));
+        }
+
+        let cause = supervise_children(children, &token, SHUTDOWN_TIMEOUT).await;
+
+        match cause {
+            Some(error) => Err(error),
+            None => Ok(()),
+        }
     }
 }
 
-/// Receive peer augmented info over channel and connect to peer.
-fn manage_peers(
+/// Receives peer connection info and user actions. Never returns.
+async fn run_peer_loop(
     socket: veq::veq::VeqSocket,
-    app_event_tx: Option<mpsc::UnboundedSender<AppEvent>>,
+    mut conn_info_rx: mpsc::UnboundedReceiver<AugmentedInfo>,
     mut user_action_rx: mpsc::UnboundedReceiver<UserInputEvent>,
-    cancellation_token: CancellationToken,
-) -> (mpsc::UnboundedSender<AugmentedInfo>, AudioOutput) {
-    // Channel for the manage_peers task to receive updated peers info.
-    let (conn_info_tx, mut conn_info_rx) = mpsc::unbounded_channel::<AugmentedInfo>();
-    // single input hub and single output mixer
-    let audio_config = AudioPipelineConfig::default();
-    let AudioInput {
-        source,
-        stats: input_stats,
-    } = start_input(audio_config);
-    let (hub, hub_task) =
-        AudioInputHub::from_chunk_source(source, audio_config, rebuild_opus_encoder);
-    // Temporary: the pump has no supervising owner yet; the audio service
-    // (next chunk) takes it. Detached until then.
-    tokio::spawn(hub_task);
-    let hub = Arc::new(hub);
-    let (output, owner) = start_output(audio_config);
-    // Temporary: likewise for the mixer owner; owned by the audio service
-    // from the next chunk on.
-    tokio::spawn(run_output_owner(owner));
-    log::info!(
-        "Audio started: host={} pipeline=({}ch {}Hz frames={})",
-        cpal_registry::shared_host().id().name(),
-        audio_config.channels(),
-        audio_config.sample_rate(),
-        audio_config.frames(),
-    );
-    let audio = SharedAudio {
-        hub,
-        input_stats,
-        output: output.clone(),
-    };
-    let metrics_audio = audio.clone();
-    let metrics_token = cancellation_token.clone();
-    tokio::spawn(async move {
-        let mut prev = metrics_audio
-            .output
-            .client
-            .snapshot()
-            .await
-            .map(|(snapshot, _)| snapshot)
-            .unwrap_or_default();
-        let mut prev_dropped = metrics_audio.output.client.dropped();
-        let mut prev_underruns = metrics_audio.output.stats.underruns();
-        let mut prev_overruns = metrics_audio.output.stats.overruns();
-        let mut prev_input_errors = stream_errors::input_errors();
-        let mut prev_output_errors = stream_errors::output_errors();
-        let mut prev_input_overruns = metrics_audio.input_stats.overruns();
-        let mut ticker = tokio::time::interval(AUDIO_METRICS_INTERVAL);
-        loop {
-            tokio::select! {
-                _ = ticker.tick() => {
-                    if let Some((current, peers)) = metrics_audio.output.client.snapshot().await {
-                        let dropped = metrics_audio.output.client.dropped();
-                        let ring_underruns = metrics_audio.output.stats.underruns();
-                        let ring_overruns = metrics_audio.output.stats.overruns();
-                        let line = format_audio_interval(
-                            &prev,
-                            &current,
-                            metrics_audio.output.stats.avg_nanos(),
-                            peers,
-                            dropped.saturating_sub(prev_dropped),
-                            ring_underruns.saturating_sub(prev_underruns),
-                            ring_overruns.saturating_sub(prev_overruns),
-                        );
-                        log::info!("{line}");
-                        prev = current;
-                        prev_dropped = dropped;
-                        prev_underruns = ring_underruns;
-                        prev_overruns = ring_overruns;
-                    }
-                    let input_errors = stream_errors::input_errors();
-                    let output_errors = stream_errors::output_errors();
-                    let new_input = input_errors.since(prev_input_errors);
-                    let new_output = output_errors.since(prev_output_errors);
-                    if !new_input.is_zero() || !new_output.is_zero() {
-                        log::warn!(
-                            "cpal stream errors in last {}s: input xruns={} other={} output xruns={} other={}",
-                            AUDIO_METRICS_INTERVAL.as_secs(),
-                            new_input.xruns,
-                            new_input.other,
-                            new_output.xruns,
-                            new_output.other,
-                        );
-                    }
-                    prev_input_errors = input_errors;
-                    prev_output_errors = output_errors;
-                    let input_overruns = metrics_audio.input_stats.overruns();
-                    let new_overruns = input_overruns.saturating_sub(prev_input_overruns);
-                    if new_overruns > 0 {
-                        log::warn!(
-                            "dropped {new_overruns} input samples (capture overrun) in last {}s",
-                            AUDIO_METRICS_INTERVAL.as_secs(),
-                        );
-                    }
-                    prev_input_overruns = input_overruns;
+    app_event_tx: Option<mpsc::UnboundedSender<AppEvent>>,
+    audio: AudioHandles,
+) {
+    let mut managed_peers: HashMap<uuid::Uuid, ManagedPeer> = HashMap::new();
+    loop {
+        tokio::select! {
+            Some(augmented_info) = conn_info_rx.recv() => {
+                if socket.connection_info().public_key == augmented_info.connection_info.public_key {
+                    // Don't try to connect to self.
+                    continue;
                 }
-                _ = metrics_token.cancelled() => {
-                    log::debug!("Audio metrics shutdown.");
-                    break;
+                let id = snow_public_keys_to_uuid(&socket.connection_info().public_key, &augmented_info.connection_info.public_key);
+                if let Some(managed_peer) = update_peer_info(
+                    id, augmented_info,
+                    socket.clone(),
+                    app_event_tx.clone(),
+                    &mut managed_peers,
+                    audio.clone()) {
+                    log::debug!("Updated peer info for {id} to: {:?}", managed_peer.info());
+                    log::debug!("(Re)Connecting to peer {id}.");
+                    reconnect(managed_peer).await;
+                }
+            },
+            Some(user_action) = user_action_rx.recv() => {
+                if let Err(e) = handle_user_action(user_action, &audio, app_event_tx.clone(), &mut managed_peers).await {
+                    log::debug!("Failed to handle user action: {:?}", e);
                 }
             }
+            // Both channels closed --> park to ensure long-lived function.
+            else => std::future::pending::<()>().await,
         }
-    });
-    tokio::spawn(async move {
-        let mut managed_peers: HashMap<uuid::Uuid, ManagedPeer> = HashMap::new();
-        let audio = audio;
-        loop {
-            tokio::select! {
-                Some(augmented_info) = conn_info_rx.recv() => {
-                    if socket.connection_info().public_key == augmented_info.connection_info.public_key {
-                        // Don't try to connect to self.
-                        continue;
-                    }
-                    let id = snow_public_keys_to_uuid(&socket.connection_info().public_key, &augmented_info.connection_info.public_key);
-                    if let Some(managed_peer) = update_peer_info(
-                        id, augmented_info,
-                        socket.clone(),
-                        app_event_tx.clone(),
-                        &mut managed_peers,
-                        audio.clone()) {
-                        log::debug!("Updated peer info for {id} to: {:?}", managed_peer.info());
-                        log::debug!("(Re)Connecting to peer {id}.");
-                        reconnect(managed_peer).await;
-                    }
-                },
-                Some(user_action) = user_action_rx.recv() => {
-                    if let Err(e) = handle_user_action(user_action, &audio, app_event_tx.clone(), &mut managed_peers).await {
-                        log::debug!("Failed to handle user action: {:?}", e);
-                    }
-                }
-                _ = cancellation_token.cancelled() => {
-                    log::debug!("Peer connector shutdown.");
-                    break;
-                }
-            }
-        }
-    });
-    (conn_info_tx, output)
+    }
 }
 
 async fn reconnect(managed_peer: ManagedPeer) {
@@ -446,7 +343,7 @@ fn update_peer_info(
     socket: veq::veq::VeqSocket,
     app_event_tx: Option<mpsc::UnboundedSender<AppEvent>>,
     managed_peers: &mut HashMap<uuid::Uuid, ManagedPeer>,
-    audio: SharedAudio,
+    audio: AudioHandles,
 ) -> Option<ManagedPeer> {
     match managed_peers.get_mut(&id) {
         Some(current_managed_peer) => {
@@ -479,7 +376,7 @@ fn update_peer_info(
 
 async fn handle_user_action(
     user_action: UserInputEvent,
-    audio: &SharedAudio,
+    audio: &AudioHandles,
     app_event_tx: Option<mpsc::UnboundedSender<AppEvent>>,
     managed_peers: &mut HashMap<uuid::Uuid, ManagedPeer>,
 ) -> anyhow::Result<()> {
@@ -583,5 +480,35 @@ fn get_or_make_keypair(db: &sled::Db) -> anyhow::Result<SnowKeypair> {
             db.insert(DB_KEY_PRIVATE_KEY, bincode::serialize(&keypair)?)?;
             Ok(keypair)
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Startup failure must propagate the original error and cancel the
+    /// token so sibling services shut down. The base dir is a file so
+    /// `sled::open` fails immediately, before any socket, STUN, or audio
+    /// work, keeping the test fast and hermetic.
+    #[tokio::test]
+    async fn run_returns_startup_error_and_cancels_token() {
+        let dir = tempfile::tempdir().unwrap();
+        let file_path = dir.path().join("not-a-dir");
+        std::fs::write(&file_path, b"junk").unwrap();
+
+        let token = CancellationToken::new();
+        let result = ConnectionManager::builder()
+            .base_dir(file_path)
+            .listen_port(0)
+            .bridge_servers(vec![])
+            .ip_version(IpVersion::Dualstack)
+            .cancellation_token(token.clone())
+            .build()
+            .run()
+            .await;
+
+        assert!(result.is_err());
+        assert!(token.is_cancelled());
     }
 }

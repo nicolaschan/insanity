@@ -1,6 +1,7 @@
 use std::future::Future;
 use std::sync::Arc;
 
+use anyhow::Context;
 use tokio::sync::oneshot;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -12,7 +13,9 @@ use super::output::{AudioOutput, OutputOwner, run_output_owner, start_output};
 
 use super::stream_errors;
 use crate::audio::codec::rebuild_opus_encoder;
-use crate::supervisor::{SHUTDOWN_TIMEOUT, run_with_cancellation, supervise_children};
+use crate::supervisor::{
+    RunOutcome, SHUTDOWN_TIMEOUT, run_until_cancelled, run_with_cancellation, supervise_children,
+};
 use insanity_core::audio::codec::EncodedChunk;
 use insanity_core::audio::config::AudioPipelineConfig;
 
@@ -20,7 +23,6 @@ const AUDIO_METRICS_INTERVAL: std::time::Duration = std::time::Duration::from_se
 
 #[derive(Clone)]
 pub struct AudioHandles {
-    #[allow(dead_code)]
     pub(crate) hub: Arc<AudioInputHub<EncodedChunk>>,
     pub(crate) output: AudioOutput,
 }
@@ -38,10 +40,8 @@ async fn build_audio_handles(
         tokio::task::spawn_blocking(move || start_input(audio_config)),
         tokio::task::spawn_blocking(move || start_output(audio_config)),
     );
-    let input =
-        input_result.map_err(|error| anyhow::anyhow!("input start task failed: {error}"))?;
-    let (output, owner) =
-        output_result.map_err(|error| anyhow::anyhow!("output start task failed: {error}"))?;
+    let input = input_result.context("input start task failed")?;
+    let (output, owner) = output_result.context("output start task failed")?;
     log::info!(
         "Audio started: pipeline=({}ch {}Hz frames={})",
         audio_config.channels(),
@@ -126,26 +126,25 @@ pub async fn run_audio_service(
     token: CancellationToken,
     ready_tx: oneshot::Sender<AudioHandles>,
 ) -> anyhow::Result<()> {
-    let (handles, input_stats, pump, owner) = tokio::select! {
-        biased;
-        result = build_audio_handles(AudioPipelineConfig::default()) => match result {
-            Ok(parts) => parts,
-            Err(error) => {
-                token.cancel();
-                return Err(error);
-            }
-        },
-        _ = token.cancelled() => return Ok(()),
+    let (handles, input_stats, pump, owner) = match run_with_cancellation(
+        build_audio_handles(AudioPipelineConfig::default()),
+        token.clone(),
+    )
+    .await
+    {
+        RunOutcome::Completed(Ok(parts)) => parts,
+        RunOutcome::Completed(Err(error)) => {
+            token.cancel();
+            return Err(error);
+        }
+        RunOutcome::Cancelled => return Ok(()),
     };
     let _ = ready_tx.send(handles.clone());
 
     let mut children: JoinSet<anyhow::Result<()>> = JoinSet::new();
-    children.spawn(run_with_cancellation(pump, token.clone()));
-    children.spawn(run_with_cancellation(
-        run_output_owner(owner),
-        token.clone(),
-    ));
-    children.spawn(run_with_cancellation(
+    children.spawn(run_until_cancelled(pump, token.clone()));
+    children.spawn(run_until_cancelled(run_output_owner(owner), token.clone()));
+    children.spawn(run_until_cancelled(
         run_audio_metrics(handles.output.clone(), input_stats),
         token.clone(),
     ));
