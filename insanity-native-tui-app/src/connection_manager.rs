@@ -144,22 +144,22 @@ impl ConnectionManager {
         }
     }
 
+    /// Initializes baybridge, publishes this client's info, and returns the room poller.
+    #[allow(clippy::too_many_arguments)]
     async fn join_room(
-        &self,
+        baybridge_datadir: PathBuf,
+        bridge_servers: Vec<String>,
         room_name: &str,
+        keys: room_handler::RoomKeys,
         connection_info: ConnectionInfo,
+        display_name: Option<String>,
         conn_info_tx: mpsc::UnboundedSender<AugmentedInfo>,
-        token: CancellationToken,
+        app_event_sender: Option<mpsc::UnboundedSender<AppEvent>>,
     ) -> anyhow::Result<room_handler::RoomPoller> {
-        log::debug!(
-            "Attempting to join room {room_name} on server {:?}.",
-            self.bridge_servers
-        );
+        log::debug!("Attempting to join room {room_name} on server {bridge_servers:?}.");
 
         // Start up baybridge connection.
-        let baybridge_datadir = self.base_dir.join("baybridge");
-        let bridge_server_urls = self
-            .bridge_servers
+        let bridge_server_urls = bridge_servers
             .iter()
             .map(|s| url::Url::parse(s))
             .collect::<Result<Vec<_>, _>>()?;
@@ -168,13 +168,13 @@ impl ConnectionManager {
             .map(|url| Connection::Http(HttpConnection::new(url)))
             .collect();
         let baybridge_config =
-            baybridge::configuration::Configuration::new(baybridge_datadir.clone(), connections);
+            baybridge::configuration::Configuration::new(baybridge_datadir, connections);
         baybridge_config.init().await?;
 
         let action = Actions::new(baybridge_config);
 
         // Query self and add to UI.
-        if let Some(app_event_tx) = self.app_event_sender.clone() {
+        if let Some(app_event_tx) = app_event_sender.clone() {
             let my_public_key = action.whoami().await;
             let my_public_key_base64 = BASE64_URL_SAFE.encode(my_public_key.as_bytes());
             if let Err(e) = app_event_tx.send(AppEvent::SetOwnPublicKey(my_public_key_base64)) {
@@ -184,68 +184,91 @@ impl ConnectionManager {
 
         room_handler::construct_room_poller(
             action,
-            room_name,
+            keys,
             connection_info,
-            self.display_name.clone(),
+            display_name,
             conn_info_tx,
-            self.app_event_sender.clone(),
-            token,
+            app_event_sender,
         )
         .await
     }
 
+    /// Long-lived room service: joins the room, then polls for peers until cancellation.
+    #[allow(clippy::too_many_arguments)]
+    async fn run_room_service(
+        baybridge_datadir: PathBuf,
+        bridge_servers: Vec<String>,
+        room_name: String,
+        keys: room_handler::RoomKeys,
+        connection_info: ConnectionInfo,
+        display_name: Option<String>,
+        conn_info_tx: mpsc::UnboundedSender<AugmentedInfo>,
+        app_event_sender: Option<mpsc::UnboundedSender<AppEvent>>,
+        token: CancellationToken,
+    ) -> anyhow::Result<()> {
+        let join = Self::join_room(
+            baybridge_datadir,
+            bridge_servers,
+            &room_name,
+            keys,
+            connection_info,
+            display_name,
+            conn_info_tx,
+            app_event_sender,
+        );
+
+        let poller = match run_with_cancellation(join, token.clone()).await {
+            RunOutcome::Completed(Ok(poller)) => poller,
+            RunOutcome::Completed(Err(error)) => return Err(error),
+            RunOutcome::Cancelled => return Ok(()),
+        };
+
+        run_until_cancelled(poller.run(), token).await
+    }
+
+    /// Derives room keys when a room is configured, on the blocking pool.
+    async fn get_room_keys(
+        room_name: Option<String>,
+        token: CancellationToken,
+    ) -> anyhow::Result<Option<room_handler::RoomKeys>> {
+        match room_name {
+            Some(room_name) => tokio::task::spawn_blocking(move || {
+                room_handler::derive_room_keys(&room_name, &token)
+            })
+            .await
+            .context("key derivation task failed")?
+            .map(Some),
+            None => Ok(None),
+        }
+    }
+
     async fn startup(
-        mut self,
+        &mut self,
         token: CancellationToken,
     ) -> anyhow::Result<(
         VeqSocket,
         AudioHandles,
-        mpsc::UnboundedReceiver<AugmentedInfo>,
-        mpsc::UnboundedReceiver<UserInputEvent>,
-        Option<room_handler::RoomPoller>,
-        Option<mpsc::UnboundedSender<AppEvent>>,
+        ConnectionInfo,
+        Option<room_handler::RoomKeys>,
     )> {
-        let (socket, audio) = tokio::try_join!(
+        let (socket, audio, room_keys) = tokio::try_join!(
             Self::bind_socket(&self.base_dir, self.listen_port, self.ip_version.clone()),
             Self::get_audio_handles(self.audio_ready.take()),
+            Self::get_room_keys(self.room_name.clone(), token.clone()),
         )?;
 
         let connection_info = socket.connection_info();
         log::debug!("Connection info: {:?}", connection_info);
 
-        let (conn_info_tx, conn_info_rx) = mpsc::unbounded_channel::<AugmentedInfo>();
-
-        let room = match &self.room_name {
-            Some(room_name) => Some(
-                self.join_room(room_name, connection_info, conn_info_tx, token.clone())
-                    .await?,
-            ),
-            None => {
-                log::debug!("Not joining any room.");
-                None
-            }
-        };
-
-        let (_, user_action_rx) = self
-            .user_action_channel
-            .take()
-            .unwrap_or_else(mpsc::unbounded_channel);
-
-        anyhow::Ok((
-            socket,
-            audio,
-            conn_info_rx,
-            user_action_rx,
-            room,
-            self.app_event_sender,
-        ))
+        anyhow::Ok((socket, audio, connection_info, room_keys))
     }
 
     /// Long-lived connection service
-    pub async fn run(self) -> anyhow::Result<()> {
+    pub async fn run(mut self) -> anyhow::Result<()> {
         let token = self.cancellation_token.clone().unwrap_or_default();
+        let user_action_channel = self.user_action_channel.take();
 
-        let (socket, audio, conn_info_rx, user_action_rx, room, app_event_tx) =
+        let (socket, audio, connection_info, room_keys) =
             match run_with_cancellation(self.startup(token.clone()), token.clone()).await {
                 RunOutcome::Completed(Ok(parts)) => parts,
                 RunOutcome::Completed(Err(error)) => {
@@ -255,19 +278,36 @@ impl ConnectionManager {
                 RunOutcome::Cancelled => return Ok(()),
             };
 
+        let room_name = self.room_name.clone();
+        let (conn_info_tx, conn_info_rx) = mpsc::unbounded_channel::<AugmentedInfo>();
+        let (_, user_action_rx) = user_action_channel.unwrap_or_else(mpsc::unbounded_channel);
+
         let mut children: JoinSet<anyhow::Result<()>> = JoinSet::new();
         children.spawn(run_until_cancelled(
             run_peer_loop(
                 socket.clone(),
                 conn_info_rx,
                 user_action_rx,
-                app_event_tx,
+                self.app_event_sender.clone(),
                 audio,
             ),
             token.clone(),
         ));
-        if let Some(poller) = room {
-            children.spawn(run_until_cancelled(poller.run(), token.clone()));
+
+        if let (Some(room_name), Some(keys)) = (room_name, room_keys) {
+            children.spawn(Self::run_room_service(
+                self.base_dir.join("baybridge"),
+                self.bridge_servers.clone(),
+                room_name,
+                keys,
+                connection_info,
+                self.display_name.clone(),
+                conn_info_tx,
+                self.app_event_sender.clone(),
+                token.clone(),
+            ));
+        } else {
+            log::debug!("Not joining any room.");
         }
 
         let cause = supervise_children(children, &token, SHUTDOWN_TIMEOUT).await;

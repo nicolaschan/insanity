@@ -1,6 +1,5 @@
 use std::convert::TryInto;
 
-use anyhow::Context;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
@@ -191,10 +190,17 @@ fn hash_room_key(
     Ok(key)
 }
 
-fn derive_room_keys(
+#[derive(Clone, Copy)]
+pub(crate) struct RoomKeys {
+    encryption_key: [u8; 32],
+    fingerprint_material: [u8; 32],
+    signing_key_material: [u8; 32],
+}
+
+pub(crate) fn derive_room_keys(
     room_name: &str,
     token: &CancellationToken,
-) -> anyhow::Result<([u8; 32], [u8; 32], [u8; 32])> {
+) -> anyhow::Result<RoomKeys> {
     let argon = Argon2::default();
     let room_name = room_name.as_bytes();
     let encryption_key = hash_room_key(
@@ -213,24 +219,26 @@ fn derive_room_keys(
         anyhow::bail!("cancelled during key derivation");
     }
     let signing_key_material = hash_room_key(&argon, room_name, &SIGNING_SALT, "room signing key")?;
-    Ok((encryption_key, fingerprint_material, signing_key_material))
+    Ok(RoomKeys {
+        encryption_key,
+        fingerprint_material,
+        signing_key_material,
+    })
 }
 
 pub(crate) async fn construct_room_poller(
     action: Actions,
-    room_name: &str,
+    keys: RoomKeys,
     connection_info: veq::veq::ConnectionInfo,
     display_name: Option<String>,
     conn_info_tx: mpsc::UnboundedSender<AugmentedInfo>,
     app_event_tx: Option<mpsc::UnboundedSender<insanity_tui_adapter::AppEvent>>,
-    token: CancellationToken,
 ) -> anyhow::Result<RoomPoller> {
-    let room_name_owned = room_name.to_string();
-    let argon_token = token.clone();
-    let (encryption_key, fingerprint_material, signing_key_material) =
-        tokio::task::spawn_blocking(move || derive_room_keys(&room_name_owned, &argon_token))
-            .await
-            .context("key derivation task failed")??;
+    let RoomKeys {
+        encryption_key,
+        fingerprint_material,
+        signing_key_material,
+    } = keys;
 
     // Set up room encryption cipher
     let cipher = ChaCha20Poly1305::new(&encryption_key.into());
