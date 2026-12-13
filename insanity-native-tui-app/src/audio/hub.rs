@@ -24,8 +24,6 @@ pub struct AudioInputHub<OutputT> {
 }
 
 impl<OutputT: Clone + Send + 'static> AudioInputHub<OutputT> {
-    /// Builds the hub, returning both the hub and its task,
-    /// which must be run by the caller.
     pub fn from_chunk_source<R, E, F>(
         mut source: R,
         audio_config: AudioPipelineConfig,

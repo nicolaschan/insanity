@@ -575,8 +575,6 @@ impl App {
     }
 }
 
-/// Render loop owned by the TUI service. Exits with the terminal when the
-/// UI requests exit (`Kill`) or when all event senders are dropped.
 async fn run_render_loop(
     mut app: App,
     mut terminal: DefaultTerminal,
@@ -764,8 +762,7 @@ impl Drop for TerminalGuard {
     }
 }
 
-/// Runs the TUI as a long-lived service: owns terminal setup, the render
-/// and input tasks.
+/// Long-lived TUI service
 pub async fn run_tui_service(
     token: CancellationToken,
     config: TuiServiceConfig,

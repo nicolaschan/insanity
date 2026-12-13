@@ -57,7 +57,7 @@ async fn build_audio_handles(
     Ok((handles, input.stats, pump, owner))
 }
 
-/// Periodically logs audio pipeline metrics.
+/// Long-lived service that periodically logs audio pipeline metrics.
 async fn run_audio_metrics(output: AudioOutput, input_stats: Arc<InputStats>) {
     let mut prev = output
         .client

@@ -319,7 +319,7 @@ impl ConnectionManager {
     }
 }
 
-/// Receives peer connection info and user actions. Never returns.
+/// Long-lived peer handling service: receives peer connection info and user actions.
 async fn run_peer_loop(
     socket: veq::veq::VeqSocket,
     mut conn_info_rx: mpsc::UnboundedReceiver<AugmentedInfo>,
@@ -352,7 +352,7 @@ async fn run_peer_loop(
                     log::debug!("Failed to handle user action: {:?}", e);
                 }
             }
-            // Both channels closed --> park to ensure long-lived function.
+            // Both channels closed --> park to ensure never returns.
             else => std::future::pending::<()>().await,
         }
     }
@@ -529,8 +529,7 @@ mod tests {
 
     /// Startup failure must propagate the original error and cancel the
     /// token so sibling services shut down. The base dir is a file so
-    /// `sled::open` fails immediately, before any socket, STUN, or audio
-    /// work, keeping the test fast and hermetic.
+    /// `sled::open` fails immediately.
     #[tokio::test]
     async fn run_returns_startup_error_and_cancels_token() {
         let dir = tempfile::tempdir().unwrap();
