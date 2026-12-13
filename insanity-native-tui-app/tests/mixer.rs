@@ -276,7 +276,7 @@ async fn hub_rebuilds_encoder_on_format_change() {
         let stereo = AudioFormat::new(2, 48000);
         let mut remaining = vec![stereo.clone(); 3];
         remaining.extend(vec![mono.clone(); 3]);
-        let hub = AudioInputHub::from_chunk_source(
+        let (hub, pump) = AudioInputHub::from_chunk_source(
             FormatSwitch {
                 remaining,
                 next_sequence: 0,
@@ -284,6 +284,7 @@ async fn hub_rebuilds_encoder_on_format_change() {
             AudioPipelineConfig::default(),
             rebuild_opus_encoder,
         );
+        tokio::spawn(pump);
         let mut rx = hub.subscribe();
         let mut channels = Vec::new();
         let mut sequences = Vec::new();

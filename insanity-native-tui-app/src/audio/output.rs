@@ -85,7 +85,7 @@ impl AudioOutput {
     }
 }
 
-struct Sink {
+pub(crate) struct Sink {
     producer: Producer<f32>,
     stream: Option<send_safe::SendWrapperThread<Result<Stream, String>>>,
     converter: FormatConverter<StreamResampler>,
@@ -207,7 +207,15 @@ fn build_dummy_sink(audio_config: &AudioPipelineConfig) -> Sink {
     }
 }
 
-pub(crate) fn start_output(audio_config: AudioPipelineConfig) -> AudioOutput {
+pub(crate) struct OutputOwner {
+    pub(crate) mixer: AppMixer,
+    pub(crate) sink: Sink,
+    pub(crate) stats: Arc<OutputStats>,
+    pub(crate) op_rx: mpsc::Receiver<MixerOp>,
+    pub(crate) logical_block: usize,
+}
+
+pub(crate) fn start_output(audio_config: AudioPipelineConfig) -> (AudioOutput, OutputOwner) {
     let stats = Arc::new(OutputStats::default());
     let sink = match default_output_device() {
         Some(device) => {
@@ -233,22 +241,23 @@ pub(crate) fn start_output(audio_config: AudioPipelineConfig) -> AudioOutput {
 
     let (op_tx, op_rx) = mpsc::channel(MIXER_OPS_BOUND);
     let (bus, speaker_gain) = Gain::shared(100, MAX_VOLUME);
-    tokio::spawn(run_output_owner(
-        Mixer::new(audio_config, bus),
+    let owner = OutputOwner {
+        mixer: Mixer::new(audio_config, bus),
         sink,
-        Arc::clone(&stats),
+        stats: Arc::clone(&stats),
         op_rx,
-        audio_config.block_samples(),
-    ));
+        logical_block: audio_config.block_samples(),
+    };
 
-    AudioOutput {
+    let output = AudioOutput {
         client: MixerClient {
             tx: op_tx,
             dropped: Arc::new(AtomicUsize::new(0)),
         },
         stats,
         speaker_gain,
-    }
+    };
+    (output, owner)
 }
 
 fn activate_sink(
@@ -269,13 +278,14 @@ fn activate_sink(
     sink.play();
 }
 
-async fn run_output_owner(
-    mut mixer: AppMixer,
-    mut sink: Sink,
-    stats: Arc<OutputStats>,
-    mut op_rx: mpsc::Receiver<MixerOp>,
-    logical_block: usize,
-) {
+pub(crate) async fn run_output_owner(owner: OutputOwner) {
+    let OutputOwner {
+        mut mixer,
+        mut sink,
+        stats,
+        mut op_rx,
+        logical_block,
+    } = owner;
     debug_assert!(logical_block > 0);
     debug_assert!(sink.device_block > 0);
     activate_sink(&mut sink, &mut mixer, logical_block, &stats);

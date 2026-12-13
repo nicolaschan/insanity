@@ -1,12 +1,20 @@
-use std::{path::PathBuf, str::FromStr, time::Duration};
+use std::{path::PathBuf, str::FromStr};
 
+use anyhow::Context;
 use clap::{ArgMatches, CommandFactory, Parser, Subcommand, parser::ValueSource};
 use insanity_core::built_info;
 use insanity_native_tui_app::{
-    connection_manager::ConnectionManager, connection_manager::IpVersion, update,
+    audio::service::run_audio_service,
+    connection_manager::{ConnectionManager, IpVersion},
+    supervisor::{RunOutcome, SHUTDOWN_TIMEOUT, run_with_cancellation, supervise_children},
+    update,
 };
-use insanity_tui_adapter::AppEvent;
+use insanity_tui_adapter::{TuiServiceConfig, run_tui_service};
 use serde::Deserialize;
+use tokio::{
+    sync::{mpsc, oneshot},
+    task::JoinSet,
+};
 use tokio_util::sync::CancellationToken;
 
 // Update this number if there is a breaking change.
@@ -245,56 +253,78 @@ async fn run(unprocessed_opts: Cli) -> anyhow::Result<()> {
         whoami::fallible::hostname().unwrap_or(String::from("unknown"))
     );
 
-    let (app_event_sender, user_action_receiver, handle) = if !opts.no_tui {
-        let (x, y, z) = insanity_tui_adapter::start_tui().await.unwrap();
-        x.send(AppEvent::SetServer(opts.bridge.clone()))?;
-        if let Some(room) = opts.room.clone() {
-            x.send(AppEvent::SetRoom(room))?;
-        }
-        x.send(AppEvent::SetOwnDisplayName(display_name.clone()))?;
-        (Some(x), Some(y), Some(z))
+    // Channels shared by the services
+    let (backend_tx, backend_rx) = mpsc::unbounded_channel();
+    let (audio_ready_tx, audio_ready_rx) = oneshot::channel();
+
+    let mut children: JoinSet<anyhow::Result<()>> = JoinSet::new();
+
+    let app_events = if opts.no_tui {
+        None
     } else {
-        (None, None, None)
+        Some(mpsc::unbounded_channel())
     };
+    let app_event_sender = app_events.as_ref().map(|(tx, _rx)| tx.clone());
 
-    // Start connection manager
-    let mut conn_manager_builder =
-        ConnectionManager::builder(insanity_dir, opts.port, opts.bridge, opts.ip_version)
-            .display_name(display_name)
-            .cancellation_token(main_cancellation_token.clone());
-    if let Some(room) = opts.room {
-        conn_manager_builder = conn_manager_builder.room(room);
-    }
-    if let Some(app_event_sender) = app_event_sender {
-        conn_manager_builder = conn_manager_builder.app_event_sender(app_event_sender)
-    }
-    let connection_manager = conn_manager_builder.start().await?;
+    let conn_builder = ConnectionManager::builder()
+        .base_dir(insanity_dir)
+        .listen_port(opts.port)
+        .bridge_servers(opts.bridge.clone())
+        .ip_version(opts.ip_version)
+        .display_name(display_name.clone())
+        .cancellation_token(main_cancellation_token.clone())
+        .user_action_channel((backend_tx.clone(), backend_rx))
+        .audio_ready(audio_ready_rx)
+        .maybe_app_event_sender(app_event_sender)
+        .maybe_room_name(opts.room.clone())
+        .build();
 
-    if let Some(mut user_action_rx) = user_action_receiver {
-        // Forward user actions to connection manager.
-        tokio::spawn(async move {
-            while let Some(action) = user_action_rx.recv().await {
-                if let Err(e) = connection_manager.send_user_action(action) {
-                    log::debug!("Failed to send user action to connection manager: {:?}", e);
-                }
+    if let Some((app_event_tx, app_event_rx)) = app_events {
+        let tui_config = TuiServiceConfig {
+            servers: opts.bridge.clone(),
+            room: opts.room.clone(),
+            display_name: Some(display_name.clone()),
+        };
+        children.spawn(run_tui_service(
+            main_cancellation_token.clone(),
+            tui_config,
+            backend_tx,
+            (app_event_tx, app_event_rx),
+        ));
+    }
+    children.spawn(run_audio_service(
+        main_cancellation_token.clone(),
+        audio_ready_tx,
+    ));
+    children.spawn(conn_builder.run());
+
+    let signal_token = main_cancellation_token.clone();
+    children.spawn(async move {
+        match run_with_cancellation(
+            async {
+                tokio::signal::ctrl_c()
+                    .await
+                    .context("ctrl-c watcher failed")
+            },
+            signal_token.clone(),
+        )
+        .await
+        {
+            RunOutcome::Completed(Ok(())) => {
+                signal_token.cancel();
+                Ok(())
             }
-        });
-    }
-
-    match handle {
-        Some(handle) => {
-            insanity_tui_adapter::stop_tui(handle).await.unwrap();
+            RunOutcome::Completed(Err(error)) => Err(error),
+            RunOutcome::Cancelled => Ok(()),
         }
-        _ => loop {
-            tokio::time::sleep(Duration::from_secs(10)).await;
-        },
+    });
+
+    let cause = supervise_children(children, &main_cancellation_token, SHUTDOWN_TIMEOUT).await;
+
+    match cause {
+        Some(error) => Err(error),
+        None => Ok(()),
     }
-
-    // TODO: Maybe should wait for tasks to shutdown, but who cares?
-    main_cancellation_token.cancel();
-    tokio::time::sleep(Duration::from_millis(10)).await;
-
-    Ok(())
 }
 
 fn renew_dir(dir: &PathBuf) -> anyhow::Result<()> {

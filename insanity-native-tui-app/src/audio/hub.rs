@@ -1,3 +1,4 @@
+use std::future::Future;
 use std::sync::Arc;
 
 use tokio::sync::broadcast;
@@ -27,10 +28,10 @@ impl<OutputT: Clone + Send + 'static> AudioInputHub<OutputT> {
         mut source: R,
         audio_config: AudioPipelineConfig,
         rebuild: F,
-    ) -> Self
+    ) -> (Self, impl Future<Output = ()> + Send + 'static)
     where
         R: ChunkSource + Send + 'static,
-        E: ChunkTransform<OutputT = Option<OutputT>> + 'static,
+        E: ChunkTransform<OutputT = Option<OutputT>> + Send + 'static,
         F: FnMut(&AudioFormat) -> Option<E> + Send + 'static,
     {
         let (mute, mute_control) = Mute::shared(false);
@@ -51,15 +52,15 @@ impl<OutputT: Clone + Send + 'static> AudioInputHub<OutputT> {
             mute_control,
             mic_gain_control,
         };
-        tokio::spawn(async move {
+        let hub_task = async move {
             while let Some(chunk) = source.next_chunk().await {
                 let Some(frame) = transform.transform(chunk) else {
                     continue;
                 };
                 let _ = tx.send(frame);
             }
-        });
-        hub
+        };
+        (hub, hub_task)
     }
 
     pub fn subscribe(&self) -> broadcast::Receiver<OutputT> {

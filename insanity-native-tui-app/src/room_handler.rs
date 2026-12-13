@@ -16,6 +16,8 @@ use ed25519_dalek::{Signature, Signer, SigningKey, VerifyingKey};
 
 use argon2::Argon2;
 
+const ROOM_POLLING_INTERVAL: tokio::time::Duration = tokio::time::Duration::from_millis(1000);
+
 const ENCRYPTION_KEY_SALT: [u8; 20] = *b"tubechipchillipepper";
 const FINGERPRINT_SALT: [u8; 16] = *b"fasteturtleplane";
 const SIGNING_SALT: [u8; 19] = *b"openbinderbikezebra";
@@ -131,45 +133,118 @@ fn verify_and_decrypt(
     Ok(info)
 }
 
-/// Find peer connection info on the Bay Bridge room
-/// and send it over the conn_info_tx channel.
-pub async fn start_room_connection(
+pub(crate) struct RoomPoller {
     action: Actions,
+    cipher: ChaCha20Poly1305,
+    verifying_key: VerifyingKey,
+    room_fingerprint: String,
+    conn_info_tx: mpsc::UnboundedSender<AugmentedInfo>,
+}
+
+impl RoomPoller {
+    /// Long-lived function that polls the room for peer info.
+    pub(crate) async fn run(self) {
+        let mut interval = tokio::time::interval(ROOM_POLLING_INTERVAL);
+        interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+        let me = self.action.whoami().await;
+        loop {
+            interval.tick().await;
+            let mapping = match self.action.namespace(&self.room_fingerprint).await {
+                Ok(nsr) => nsr.mapping,
+                Err(e) => {
+                    log::warn!("Failed to retrieve peers, will retry: {e}");
+                    continue;
+                }
+            };
+            for (person, encrypted_info) in mapping {
+                if me == person {
+                    continue;
+                }
+                let Ok(info) =
+                    verify_and_decrypt(&self.cipher, &self.verifying_key, encrypted_info)
+                else {
+                    log::debug!(
+                        "Failed to parse contents of response from {person:?} into AugmentedInfo."
+                    );
+                    continue;
+                };
+                log::trace!("Got info from {person:?}: {:?}", info);
+                if let Err(e) = self.conn_info_tx.send(info) {
+                    log::debug!("Failed to send received connection info from {person:?}: {e:#}");
+                }
+            }
+        }
+    }
+}
+
+fn hash_room_key(
+    argon: &Argon2,
+    room_name: &[u8],
+    salt: &[u8],
+    label: &'static str,
+) -> anyhow::Result<[u8; 32]> {
+    let mut key = [0u8; 32];
+    argon
+        .hash_password_into(room_name, salt, &mut key)
+        .map_err(|error| anyhow::anyhow!("{label}: {error}"))?;
+    Ok(key)
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct RoomKeys {
+    encryption_key: [u8; 32],
+    fingerprint_material: [u8; 32],
+    signing_key_material: [u8; 32],
+}
+
+pub(crate) fn derive_room_keys(
     room_name: &str,
+    token: &CancellationToken,
+) -> anyhow::Result<RoomKeys> {
+    let argon = Argon2::default();
+    let room_name = room_name.as_bytes();
+    let encryption_key = hash_room_key(
+        &argon,
+        room_name,
+        &ENCRYPTION_KEY_SALT,
+        "room encryption key",
+    )?;
+    // Cancellation checks between hashes to avoid unnecessary time-consuming work.
+    if token.is_cancelled() {
+        anyhow::bail!("cancelled during key derivation");
+    }
+    let fingerprint_material =
+        hash_room_key(&argon, room_name, &FINGERPRINT_SALT, "room fingerprint")?;
+    if token.is_cancelled() {
+        anyhow::bail!("cancelled during key derivation");
+    }
+    let signing_key_material = hash_room_key(&argon, room_name, &SIGNING_SALT, "room signing key")?;
+    Ok(RoomKeys {
+        encryption_key,
+        fingerprint_material,
+        signing_key_material,
+    })
+}
+
+pub(crate) async fn construct_room_poller(
+    action: Actions,
+    keys: RoomKeys,
     connection_info: veq::veq::ConnectionInfo,
     display_name: Option<String>,
     conn_info_tx: mpsc::UnboundedSender<AugmentedInfo>,
     app_event_tx: Option<mpsc::UnboundedSender<insanity_tui_adapter::AppEvent>>,
-    cancellation_token: CancellationToken,
-) -> anyhow::Result<()> {
-    let argon = Argon2::default();
+) -> anyhow::Result<RoomPoller> {
+    let RoomKeys {
+        encryption_key,
+        fingerprint_material,
+        signing_key_material,
+    } = keys;
 
     // Set up room encryption cipher
-    let cipher = {
-        let mut encryption_key = [0u8; 32];
-        if let Err(e) = argon.hash_password_into(
-            room_name.as_bytes(),
-            &ENCRYPTION_KEY_SALT,
-            &mut encryption_key,
-        ) {
-            anyhow::bail!(e);
-        }
-        ChaCha20Poly1305::new(&encryption_key.into())
-    };
+    let cipher = ChaCha20Poly1305::new(&encryption_key.into());
 
-    // Make fingerprint (which will be used as key on baybridge) by hashing encryption_
-    let room_fingerprint = {
-        let mut fingerprint_material = [0u8; 32];
-        if let Err(e) = argon.hash_password_into(
-            room_name.as_bytes(),
-            &FINGERPRINT_SALT,
-            &mut fingerprint_material,
-        ) {
-            anyhow::bail!(e);
-        }
-        let fingerprint = blake3::hash(&fingerprint_material);
-        fingerprint.to_string()
-    };
+    // Make fingerprint (which will be used as key on baybridge)
+    let room_fingerprint = blake3::hash(&fingerprint_material).to_string();
     log::debug!("Room fingerprint: {room_fingerprint}");
     if let Some(app_event_tx) = app_event_tx.clone()
         && let Err(e) = app_event_tx.send(insanity_tui_adapter::AppEvent::SetRoomFingerprint(
@@ -179,17 +254,8 @@ pub async fn start_room_connection(
         log::debug!("Failed to write room fingerprint to UI: {e}");
     }
 
-    let signing_key = {
-        let mut signing_key_material = [0u8; 32];
-        if let Err(e) = argon.hash_password_into(
-            room_name.as_bytes(),
-            &SIGNING_SALT,
-            &mut signing_key_material,
-        ) {
-            anyhow::bail!(e);
-        }
-        ed25519_dalek::SigningKey::from_bytes(&signing_key_material)
-    };
+    let signing_key = ed25519_dalek::SigningKey::from_bytes(&signing_key_material);
+    let verifying_key = signing_key.verifying_key();
 
     // Write self to server.
     // TODO: handle default name better
@@ -204,61 +270,19 @@ pub async fn start_room_connection(
     )
     .await?;
 
-    // Start background task to read connections to the room.
-    tokio::spawn(async move {
-        let verifying_key = signing_key.verifying_key();
-        tokio::select! {
-            _ = retrieve_peers(action, &cipher, &verifying_key, &room_fingerprint, conn_info_tx) => {
-                log::error!("Retrieve peers loop exited unexpectedly.");
-            },
-            _ = cancellation_token.cancelled() => {
-                log::debug!("Baybridge-related tasks shutdown.");
-            }
-        }
-    });
-    Ok(())
-}
-
-async fn retrieve_peers(
-    action: Actions,
-    cipher: &ChaCha20Poly1305,
-    verifying_key: &VerifyingKey,
-    room_fingerprint: &str,
-    conn_info_tx: mpsc::UnboundedSender<AugmentedInfo>,
-) {
-    let mut interval = tokio::time::interval(tokio::time::Duration::from_millis(1000));
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-    let me = action.whoami().await;
-    loop {
-        interval.tick().await;
-        let mapping = match action.namespace(room_fingerprint).await {
-            Ok(nsr) => nsr.mapping,
-            Err(e) => {
-                log::warn!("Failed to retrieve peers, will retry: {e}");
-                continue;
-            }
-        };
-        for (person, encrypted_info) in mapping {
-            if me == person {
-                continue;
-            }
-            let Ok(info) = verify_and_decrypt(cipher, verifying_key, encrypted_info) else {
-                log::debug!(
-                    "Failed to parse contents of response from {person:?} into AugmentedInfo."
-                );
-                continue;
-            };
-            log::trace!("Got info from {person:?}: {:?}", info);
-            if let Err(e) = conn_info_tx.send(info) {
-                log::debug!("Failed to send received connection info from {person:?}: {e:#}");
-            }
-        }
-    }
+    Ok(RoomPoller {
+        action,
+        cipher,
+        verifying_key,
+        room_fingerprint,
+        conn_info_tx,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::supervisor::run_until_cancelled;
     use baybridge::configuration::Configuration;
     use baybridge::connectors::{connection::Connection, http::HttpConnection};
     use std::time::Duration;
@@ -281,9 +305,16 @@ mod tests {
         let cipher = ChaCha20Poly1305::new(&[0u8; 32].into());
         let verifying_key = SigningKey::from_bytes(&[1u8; 32]).verifying_key();
         let (tx, _rx) = mpsc::unbounded_channel();
+        let poller = RoomPoller {
+            action,
+            cipher,
+            verifying_key,
+            room_fingerprint: "room".to_string(),
+            conn_info_tx: tx,
+        };
         let result = tokio::time::timeout(
             Duration::from_millis(2500),
-            retrieve_peers(action, &cipher, &verifying_key, "room", tx),
+            run_until_cancelled(poller.run(), CancellationToken::new()),
         )
         .await;
         assert!(result.is_err(), "loop exited: {result:?}");

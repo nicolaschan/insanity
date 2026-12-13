@@ -15,6 +15,7 @@ path = "src/main.rs"
 
 [dependencies]
 insanity-core = { path = "../insanity-core" }
+anyhow = "1.0.82"
 crossterm = "0.29"
 tokio = { version = "1.16.1", features = [
     "sync",
@@ -22,7 +23,9 @@ tokio = { version = "1.16.1", features = [
     "rt-multi-thread",
     "macros",
     "time",
+    "signal",
 ] }
+tokio-util = { version = "0.7.10", features = ["full"] }
 ratatui = "0.30.2"
 textwrap = "0.16"
 

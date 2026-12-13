@@ -1,3 +1,4 @@
+use anyhow::Context;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::{
     execute,
@@ -8,9 +9,10 @@ use ratatui::{DefaultTerminal, Terminal, backend::Backend, backend::CrosstermBac
 use std::collections::BTreeMap;
 use std::{error::Error, io};
 use tokio::{
-    sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel},
+    sync::mpsc::{UnboundedReceiver, UnboundedSender},
     task::JoinHandle,
 };
+use tokio_util::sync::CancellationToken;
 
 mod components;
 mod editor;
@@ -573,44 +575,39 @@ impl App {
     }
 }
 
-pub async fn get_sender(
+async fn run_render_loop(
     mut app: App,
     mut terminal: DefaultTerminal,
-) -> (UnboundedSender<AppEvent>, JoinHandle<DefaultTerminal>) {
-    let (sender, mut receiver): (UnboundedSender<AppEvent>, UnboundedReceiver<AppEvent>) =
-        unbounded_channel();
-    let handle = tokio::spawn(async move {
-        let mut batch = Vec::with_capacity(EVENT_BATCH_BOUND);
-        let mut pending: Vec<AppEvent> = Vec::new();
-        let mut ticker = tokio::time::interval(LOUDNESS_RENDER_INTERVAL);
-        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
-        ticker.tick().await;
-        loop {
-            tokio::select! {
-                biased;
-                count = receiver.recv_many(&mut batch, EVENT_BATCH_BOUND) => {
-                    if count == 0 {
-                        break;
-                    }
-                    if drain_batch(&mut app, &mut batch, &mut pending)
-                        && let Ok(true) = app.render(&mut terminal)
-                    {
-                        break;
-                    }
+    mut receiver: UnboundedReceiver<AppEvent>,
+) -> DefaultTerminal {
+    let mut batch = Vec::with_capacity(EVENT_BATCH_BOUND);
+    let mut pending: Vec<AppEvent> = Vec::new();
+    let mut ticker = tokio::time::interval(LOUDNESS_RENDER_INTERVAL);
+    ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    ticker.tick().await;
+    loop {
+        tokio::select! {
+            biased;
+            count = receiver.recv_many(&mut batch, EVENT_BATCH_BOUND) => {
+                if count == 0 {
+                    break;
                 }
-                _ = ticker.tick() => {
-                    if flush_pending(&mut app, &mut pending)
-                        && let Ok(true) = app.render(&mut terminal)
-                    {
-                        break;
-                    }
+                if drain_batch(&mut app, &mut batch, &mut pending)
+                    && let Ok(true) = app.render(&mut terminal)
+                {
+                    break;
+                }
+            }
+            _ = ticker.tick() => {
+                if flush_pending(&mut app, &mut pending)
+                    && let Ok(true) = app.render(&mut terminal)
+                {
+                    break;
                 }
             }
         }
-        terminal
-    });
-    sender.send(AppEvent::Nothing).unwrap();
-    (sender, handle)
+    }
+    terminal
 }
 
 fn drain_batch(app: &mut App, batch: &mut Vec<AppEvent>, pending: &mut Vec<AppEvent>) -> bool {
@@ -635,7 +632,7 @@ fn flush_pending(app: &mut App, pending: &mut Vec<AppEvent>) -> bool {
     dirty
 }
 
-pub async fn handle_input(sender: UnboundedSender<AppEvent>) -> JoinHandle<()> {
+pub fn handle_input(sender: UnboundedSender<AppEvent>) -> JoinHandle<()> {
     tokio::task::spawn_blocking(move || {
         loop {
             match event::read().unwrap() {
@@ -718,35 +715,120 @@ pub async fn handle_input(sender: UnboundedSender<AppEvent>) -> JoinHandle<()> {
     })
 }
 
-pub async fn start_tui() -> Result<
-    (
-        UnboundedSender<AppEvent>,
-        UnboundedReceiver<UserInputEvent>,
-        JoinHandle<DefaultTerminal>,
-    ),
-    Box<dyn Error>,
-> {
-    enable_raw_mode()?;
-    let mut stdout = std::io::stdout();
-    execute!(stdout, EnterAlternateScreen)?;
-    let backend = CrosstermBackend::new(stdout);
-    let mut terminal = Terminal::new(backend)?;
-    terminal.clear()?;
-
-    let (app_user_action_sender, app_user_action_receiver) = unbounded_channel();
-
-    let app = App::new(app_user_action_sender);
-    let (app_event_sender, handle) = get_sender(app, terminal).await;
-    handle_input(app_event_sender.clone()).await;
-    Ok((app_event_sender, app_user_action_receiver, handle))
+pub fn restore_terminal(mut terminal: DefaultTerminal) -> Result<(), Box<dyn Error>> {
+    disable_raw_mode()?;
+    execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
+    terminal.show_cursor()?;
+    Ok(())
 }
 
-pub async fn stop_tui(handle: JoinHandle<DefaultTerminal>) -> Result<(), Box<dyn Error>> {
-    let mut terminal = handle.await.unwrap();
-    disable_raw_mode().unwrap();
-    execute!(terminal.backend_mut(), LeaveAlternateScreen).unwrap();
-    terminal.show_cursor().unwrap();
-    Ok(())
+/// Best-effort terminal restore when the render task handle is gone
+/// (aborted) and there is no `Terminal` object to work with.
+pub fn force_restore_terminal() {
+    let _ = disable_raw_mode();
+    let _ = execute!(io::stdout(), LeaveAlternateScreen);
+    let _ = execute!(io::stdout(), crossterm::cursor::Show);
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct TuiServiceConfig {
+    pub servers: Vec<String>,
+    pub room: Option<String>,
+    pub display_name: Option<String>,
+}
+
+/// Synchronous terminal guard. Restores terminal modes if the service
+/// future is dropped without explicit restoration (panic or abort).
+/// Disarmed after explicit restoration on the normal paths.
+struct TerminalGuard {
+    armed: bool,
+}
+
+impl TerminalGuard {
+    fn arm() -> Self {
+        TerminalGuard { armed: true }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for TerminalGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            force_restore_terminal();
+        }
+    }
+}
+
+/// Long-lived TUI service
+pub async fn run_tui_service(
+    token: CancellationToken,
+    config: TuiServiceConfig,
+    user_action_tx: UnboundedSender<UserInputEvent>,
+    app_events: (UnboundedSender<AppEvent>, UnboundedReceiver<AppEvent>),
+) -> anyhow::Result<()> {
+    let mut guard = TerminalGuard::arm();
+
+    enable_raw_mode().context("failed to enable raw mode")?;
+    let mut stdout = io::stdout();
+    execute!(stdout, EnterAlternateScreen).context("failed to enter alternate screen")?;
+    let backend = CrosstermBackend::new(stdout);
+    let mut terminal = Terminal::new(backend).context("failed to create terminal")?;
+    terminal.clear().context("failed to clear terminal")?;
+
+    let (app_event_sender, app_event_rx) = app_events;
+    let app = App::new(user_action_tx);
+    let mut render_handle = tokio::spawn(run_render_loop(app, terminal, app_event_rx));
+    app_event_sender
+        .send(AppEvent::Nothing)
+        .context("failed to kick first render")?;
+    app_event_sender
+        .send(AppEvent::SetServer(config.servers))
+        .context("failed to publish server list")?;
+    if let Some(room) = config.room {
+        app_event_sender
+            .send(AppEvent::SetRoom(room))
+            .context("failed to publish room")?;
+    }
+    if let Some(display_name) = config.display_name {
+        app_event_sender
+            .send(AppEvent::SetOwnDisplayName(display_name))
+            .context("failed to publish display name")?;
+    }
+
+    // Detached input thread
+    let _input_handle = handle_input(app_event_sender.clone());
+
+    let shutdown: anyhow::Result<DefaultTerminal> = tokio::select! {
+        biased;
+        render_result = &mut render_handle => {
+            token.cancel();
+            render_result.context("TUI render task failed")
+        }
+        _ = token.cancelled() => {
+            let _ = app_event_sender.send(AppEvent::Kill);
+            (&mut render_handle)
+                .await
+                .context("TUI render task failed")
+        }
+    };
+
+    // Disarming guard to handle nominal shutdown.
+    guard.disarm();
+
+    match shutdown {
+        Ok(terminal) => {
+            restore_terminal(terminal)
+                .map_err(|error| anyhow::anyhow!("failed to restore terminal: {error}"))?;
+            Ok(())
+        }
+        Err(error) => {
+            force_restore_terminal();
+            Err(error)
+        }
+    }
 }
 
 fn add_in_bounds(value: usize, min: usize, max: usize, delta: isize) -> usize {
@@ -765,6 +847,7 @@ mod render_scaling_tests {
     use super::*;
     use insanity_core::user_input_event::DenoiseSelection;
     use ratatui::{Terminal, backend::TestBackend};
+    use tokio::sync::mpsc::unbounded_channel;
 
     const TICKS: usize = 100;
     const HI_PRI_AT: [usize; 5] = [10, 30, 50, 70, 90];
