@@ -2620,7 +2620,7 @@ dependencies = [
 
 [[package]]
 name = "insanity-core"
-version = "1.7.8"
+version = "1.7.9"
 dependencies = [
  "bon",
  "built",
@@ -2629,7 +2629,7 @@ dependencies = [
 
 [[package]]
 name = "insanity-native-tui-app"
-version = "1.7.8"
+version = "1.7.9"
 dependencies = [
  "anyhow",
  "approx",
@@ -2677,7 +2677,7 @@ dependencies = [
 
 [[package]]
 name = "insanity-tui-adapter"
-version = "1.7.8"
+version = "1.7.9"
 dependencies = [
  "anyhow",
  "built",
@@ -4476,7 +4476,7 @@ dependencies = [
 
 [[package]]
 name = "rubato-audio-source"
-version = "1.7.8"
+version = "1.7.9"
 dependencies = [
  "insanity-core",
  "log",
