@@ -1,4 +1,4 @@
-use std::{path::PathBuf, str::FromStr};
+use std::{path::PathBuf, process::ExitCode, str::FromStr};
 
 use anyhow::Context;
 use clap::{ArgMatches, CommandFactory, Parser, Subcommand, parser::ValueSource};
@@ -132,11 +132,35 @@ fn merge_configs(primary: Cli, secondary: OptionalRunOptions, matches: &ArgMatch
 }
 
 #[tokio::main]
-async fn main() -> anyhow::Result<()> {
-    let cli_opts: Cli = Cli::parse();
+async fn main() -> ExitCode {
+    let cli_opts = match Cli::try_parse() {
+        Ok(opts) => opts,
+        Err(message) => {
+            print!("{message}");
+            return ExitCode::from(message.exit_code() as u8);
+        }
+    };
 
+    match execute(cli_opts).await {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            println!("Error: {error:#}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+async fn execute(cli_opts: Cli) -> anyhow::Result<()> {
     match cli_opts.command {
-        None | Some(Commands::Run) => run(cli_opts).await,
+        None | Some(Commands::Run) => {
+            let result = run(cli_opts).await;
+            match &result {
+                Ok(()) => log::info!("Insanity shutdown normally"),
+                Err(error) => log::error!("Insanity shutdown with error: {error:#}"),
+            }
+            log::logger().flush();
+            result
+        }
         Some(Commands::Update { dry_run, force }) => update::update(dry_run, force).await,
         Some(Commands::PrintConfig) => {
             print_config_file(cli_opts.config_file);
@@ -155,13 +179,16 @@ async fn main() -> anyhow::Result<()> {
     }
 }
 
+fn default_config_file_path() -> Option<PathBuf> {
+    dirs::config_local_dir()
+        .map(|dir| dir.join(INSANITY_CONFIG_LOCATION.iter().collect::<PathBuf>()))
+}
+
 fn get_config_file_path(config_file_path_arg: Option<&String>) -> PathBuf {
-    match config_file_path_arg {
-        Some(path) => PathBuf::from_str(path).unwrap(),
-        None => dirs::config_local_dir()
-            .expect("No config directory‽")
-            .join(INSANITY_CONFIG_LOCATION.iter().collect::<PathBuf>()),
-    }
+    config_file_path_arg
+        .map(PathBuf::from)
+        .or_else(default_config_file_path)
+        .expect("No config directory‽")
 }
 
 fn get_insanity_dir(dir_arg: Option<&String>) -> PathBuf {
@@ -187,6 +214,42 @@ fn print_config_file(config_file_path: Option<String>) {
             println!("Error reading config file: {e}");
         }
     };
+}
+
+fn load_run_options(cli: Cli) -> anyhow::Result<RunOptions> {
+    let config_file_path = std::path::absolute(get_config_file_path(cli.config_file.as_ref()))?;
+    log::debug!("Config file path: {:?}", config_file_path);
+    let config_file: OptionalRunOptions = match std::fs::read_to_string(&config_file_path) {
+        Ok(string) => toml::from_str(&string)
+            .with_context(|| format!("Invalid config file {}", config_file_path.display()))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && cli.config_file.is_none() => {
+            OptionalRunOptions::default()
+        }
+        Err(e) => {
+            return Err(e).with_context(|| {
+                format!("Could not read config file {}", config_file_path.display())
+            });
+        }
+    };
+
+    let opts = merge_configs(cli, config_file, &Cli::command().get_matches());
+    if opts.bridge.is_empty() {
+        let override_note = default_config_file_path()
+            .filter(|default| *default != config_file_path)
+            .map(|default| {
+                format!(
+                    " --config-file overrides the default config at {}.",
+                    default.display()
+                )
+            })
+            .unwrap_or_default();
+        anyhow::bail!(
+            "No Baybridge servers configured. Set bridge in {} or pass --bridge <URL>.{override_note}",
+            config_file_path.display()
+        );
+    }
+
+    Ok(opts)
 }
 
 async fn run(unprocessed_opts: Cli) -> anyhow::Result<()> {
@@ -221,9 +284,9 @@ async fn run(unprocessed_opts: Cli) -> anyhow::Result<()> {
         .level_for("veq", own_crate_level)
         .level_for("udpp", own_crate_level)
         .level_for("baybridge", own_crate_level)
-        .chain(fern::log_file(log_path).expect("could not create insanity log file"))
+        .chain(fern::log_file(log_path).context("Could not create Insanity log file")?)
         .apply()
-        .expect("could not setup logging");
+        .context("Could not set up logging")?;
 
     log::info!(
         "Starting insanity v{} ({}; {}; {} profile)",
@@ -233,19 +296,7 @@ async fn run(unprocessed_opts: Cli) -> anyhow::Result<()> {
         built_info::PROFILE
     );
 
-    // Read config file.
-    let config_file_path = get_config_file_path(unprocessed_opts.config_file.as_ref());
-    log::debug!("Config file path: {:?}", config_file_path);
-    let config_file: OptionalRunOptions = match std::fs::read_to_string(config_file_path) {
-        Ok(string) => toml::from_str(&string).expect("Failed to deserialize config file."),
-        Err(e) => {
-            log::debug!("Error reading config file: {e}");
-            OptionalRunOptions::default()
-        }
-    };
-
-    // Merge configs
-    let opts = merge_configs(unprocessed_opts, config_file, &Cli::command().get_matches());
+    let opts = load_run_options(unprocessed_opts)?;
 
     let display_name = format!(
         "{} [{}]",
