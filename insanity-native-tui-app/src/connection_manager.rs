@@ -5,7 +5,7 @@ use std::{
 };
 
 use anyhow::Context;
-use base64::{Engine, prelude::BASE64_URL_SAFE};
+use baybridge::configuration::{Configuration, Connection, HttpConnection};
 use bon::bon;
 use insanity_core::user_input_event::{DenoiseSelection, UserInputEvent};
 use insanity_tui_adapter::AppEvent;
@@ -31,10 +31,6 @@ use crate::{
     },
 };
 
-use baybridge::{
-    client::Actions,
-    connectors::{connection::Connection, http::HttpConnection},
-};
 use veq::snow_types::SnowPublicKey;
 
 const DB_KEY_PRIVATE_KEY: &str = "private_key";
@@ -144,86 +140,32 @@ impl ConnectionManager {
         }
     }
 
-    /// Initializes baybridge, publishes this client's info, and returns the room poller.
-    #[allow(clippy::too_many_arguments)]
-    async fn join_room(
-        baybridge_datadir: PathBuf,
-        bridge_servers: Vec<String>,
-        room_name: &str,
-        keys: room_handler::RoomKeys,
-        connection_info: ConnectionInfo,
-        display_name: Option<String>,
-        conn_info_tx: mpsc::UnboundedSender<AugmentedInfo>,
-        app_event_sender: Option<mpsc::UnboundedSender<AppEvent>>,
-    ) -> anyhow::Result<room_handler::RoomPoller> {
-        log::debug!("Attempting to join room {room_name} on server {bridge_servers:?}.");
-
-        // Start up baybridge connection.
-        let bridge_server_urls = bridge_servers
-            .iter()
-            .map(|s| url::Url::parse(s))
-            .collect::<Result<Vec<_>, _>>()?;
-        let connections = bridge_server_urls
-            .into_iter()
-            .map(|url| Connection::Http(HttpConnection::new(url)))
-            .collect();
-        let baybridge_config =
-            baybridge::configuration::Configuration::new(baybridge_datadir, connections);
-        baybridge_config.init().await?;
-
-        let action = Actions::new(baybridge_config);
-
-        // Query self and add to UI.
-        if let Some(app_event_tx) = app_event_sender.clone() {
-            let my_public_key = action.whoami().await;
-            let my_public_key_base64 = BASE64_URL_SAFE.encode(my_public_key.as_bytes());
-            if let Err(e) = app_event_tx.send(AppEvent::SetOwnPublicKey(my_public_key_base64)) {
-                log::debug!("Failed to write own public key to UI: {e}");
-            }
-        }
-
-        room_handler::construct_room_poller(
-            action,
-            keys,
-            connection_info,
-            display_name,
-            conn_info_tx,
-            app_event_sender,
-        )
-        .await
-    }
-
     /// Long-lived room service: joins the room, then polls for peers until cancellation.
-    #[allow(clippy::too_many_arguments)]
     async fn run_room_service(
-        baybridge_datadir: PathBuf,
-        bridge_servers: Vec<String>,
-        room_name: String,
+        self,
         keys: room_handler::RoomKeys,
         connection_info: ConnectionInfo,
-        display_name: Option<String>,
         conn_info_tx: mpsc::UnboundedSender<AugmentedInfo>,
-        app_event_sender: Option<mpsc::UnboundedSender<AppEvent>>,
         token: CancellationToken,
     ) -> anyhow::Result<()> {
-        let join = Self::join_room(
-            baybridge_datadir,
-            bridge_servers,
-            &room_name,
+        let connections = self
+            .bridge_servers
+            .iter()
+            .map(|s| url::Url::parse(s).map(|url| Connection::Http(HttpConnection::new(url))))
+            .collect::<Result<Vec<_>, _>>()?;
+        let config = Configuration::new(self.base_dir.join("baybridge"), connections);
+        let setup = room_handler::RoomPoller::new(
+            config,
             keys,
             connection_info,
-            display_name,
+            self.display_name,
             conn_info_tx,
-            app_event_sender,
+            self.app_event_sender,
         );
-
-        let poller = match run_with_cancellation(join, token.clone()).await {
-            RunOutcome::Completed(Ok(poller)) => poller,
-            RunOutcome::Completed(Err(error)) => return Err(error),
-            RunOutcome::Cancelled => return Ok(()),
-        };
-
-        run_until_cancelled(poller.run(), token).await
+        match run_with_cancellation(setup, token.clone()).await {
+            RunOutcome::Completed(poller) => poller?.run(token).await,
+            RunOutcome::Cancelled => Ok(()),
+        }
     }
 
     /// Derives room keys when a room is configured, on the blocking pool.
@@ -254,7 +196,7 @@ impl ConnectionManager {
         let (socket, audio, room_keys) = tokio::try_join!(
             Self::bind_socket(&self.base_dir, self.listen_port, self.ip_version.clone()),
             Self::get_audio_handles(self.audio_ready.take()),
-            Self::get_room_keys(self.room_name.clone(), token.clone()),
+            Self::get_room_keys(self.room_name.take(), token),
         )?;
 
         let connection_info = socket.connection_info();
@@ -265,7 +207,7 @@ impl ConnectionManager {
 
     /// Long-lived connection service
     pub async fn run(mut self) -> anyhow::Result<()> {
-        let token = self.cancellation_token.clone().unwrap_or_default();
+        let token = self.cancellation_token.take().unwrap_or_default();
         let user_action_channel = self.user_action_channel.take();
 
         let (socket, audio, connection_info, room_keys) =
@@ -278,14 +220,13 @@ impl ConnectionManager {
                 RunOutcome::Cancelled => return Ok(()),
             };
 
-        let room_name = self.room_name.clone();
         let (conn_info_tx, conn_info_rx) = mpsc::unbounded_channel::<AugmentedInfo>();
         let (_, user_action_rx) = user_action_channel.unwrap_or_else(mpsc::unbounded_channel);
 
         let mut children: JoinSet<anyhow::Result<()>> = JoinSet::new();
         children.spawn(run_until_cancelled(
             run_peer_loop(
-                socket.clone(),
+                socket,
                 conn_info_rx,
                 user_action_rx,
                 self.app_event_sender.clone(),
@@ -294,17 +235,16 @@ impl ConnectionManager {
             token.clone(),
         ));
 
-        if let (Some(room_name), Some(keys)) = (room_name, room_keys) {
-            children.spawn(Self::run_room_service(
-                self.base_dir.join("baybridge"),
-                self.bridge_servers.clone(),
-                room_name,
+        if let Some(keys) = room_keys {
+            log::debug!(
+                "Joining room on Baybridge servers {:?}",
+                self.bridge_servers
+            );
+            children.spawn(self.run_room_service(
                 keys,
                 connection_info,
-                self.display_name.clone(),
                 conn_info_tx,
-                self.app_event_sender.clone(),
-                token.clone(),
+                token.child_token(),
             ));
         } else {
             log::debug!("Not joining any room.");
