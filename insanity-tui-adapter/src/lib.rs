@@ -1,17 +1,15 @@
 use anyhow::Context;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+use crossterm::event::{Event, EventStream, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::{
     execute,
     terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
 };
+use futures_util::StreamExt;
 use insanity_core::user_input_event::{DenoiseSelection, UserInputEvent};
 use ratatui::{DefaultTerminal, Terminal, backend::Backend, backend::CrosstermBackend};
 use std::collections::BTreeMap;
 use std::{error::Error, io};
-use tokio::{
-    sync::mpsc::{UnboundedReceiver, UnboundedSender},
-    task::JoinHandle,
-};
+use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender};
 use tokio_util::sync::CancellationToken;
 
 mod components;
@@ -42,6 +40,7 @@ pub(crate) const MUTE_KEY: char = 'm';
 const NUM_TABS: usize = 3;
 const TAB_NAMES: [&str; NUM_TABS] = [TAB_NAME_MAIN, TAB_NAME_CHAT, TAB_NAME_SETTINGS];
 
+const INPUT_BATCH_BOUND: usize = 16;
 const EVENT_BATCH_BOUND: usize = 64;
 const LOUDNESS_RENDER_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
 
@@ -492,9 +491,9 @@ impl App {
             let default = "Me".to_string();
             let own_address = self.own_public_key.clone().unwrap_or(default);
             self.add_message((own_address, message.clone()));
-            self.user_action_sender
-                .send(UserInputEvent::SendMessage(message))
-                .unwrap();
+            let _ = self
+                .user_action_sender
+                .send(UserInputEvent::SendMessage(message));
         }
     }
 
@@ -564,155 +563,112 @@ impl App {
 
     fn toggle_mute_self(&mut self) {
         self.mute_self = !self.mute_self;
-        self.user_action_sender
-            .send(UserInputEvent::SetMuteSelf(self.mute_self))
-            .unwrap();
+        let _ = self
+            .user_action_sender
+            .send(UserInputEvent::SetMuteSelf(self.mute_self));
     }
 
-    pub fn render<B: Backend>(&self, terminal: &mut Terminal<B>) -> io::Result<bool> {
-        terminal.draw(|f| render::ui(f, self)).unwrap();
+    pub fn render<B: Backend>(&self, terminal: &mut Terminal<B>) -> Result<bool, B::Error> {
+        terminal.draw(|f| render::ui(f, self))?;
         Ok(self.killed)
     }
 }
 
 async fn run_render_loop(
     mut app: App,
-    mut terminal: DefaultTerminal,
-    mut receiver: UnboundedReceiver<AppEvent>,
-) -> DefaultTerminal {
+    terminal: &mut DefaultTerminal,
+    (sender, mut receiver): (UnboundedSender<AppEvent>, UnboundedReceiver<AppEvent>),
+) -> anyhow::Result<()> {
+    app.render(terminal).context("Failed to render terminal")?;
+    let mut input = EventStream::new().ready_chunks(INPUT_BATCH_BOUND);
     let mut batch = Vec::with_capacity(EVENT_BATCH_BOUND);
-    let mut pending: Vec<AppEvent> = Vec::new();
+    let mut deferred_dirty = false;
     let mut ticker = tokio::time::interval(LOUDNESS_RENDER_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     ticker.tick().await;
     loop {
-        tokio::select! {
-            biased;
+        let render = tokio::select! {
+            events = input.next() => {
+                let Some(events) = events else { break };
+                for event in events {
+                    let event = event.context("Failed to read terminal input")?;
+                    if let Some(event) = terminal_event_to_app_event(event) {
+                        sender.send(event).context("Failed to forward terminal input")?;
+                    }
+                }
+                continue;
+            }
             count = receiver.recv_many(&mut batch, EVENT_BATCH_BOUND) => {
                 if count == 0 {
                     break;
                 }
-                if drain_batch(&mut app, &mut batch, &mut pending)
-                    && let Ok(true) = app.render(&mut terminal)
-                {
-                    break;
-                }
+                drain_batch(&mut app, &mut batch, &mut deferred_dirty)
             }
-            _ = ticker.tick() => {
-                if flush_pending(&mut app, &mut pending)
-                    && let Ok(true) = app.render(&mut terminal)
-                {
-                    break;
-                }
+            _ = ticker.tick() => deferred_dirty,
+        };
+        if render {
+            deferred_dirty = false;
+            if app.render(terminal).context("Failed to render terminal")? {
+                break;
             }
         }
     }
-    terminal
+    Ok(())
 }
 
-fn drain_batch(app: &mut App, batch: &mut Vec<AppEvent>, pending: &mut Vec<AppEvent>) -> bool {
-    let mut render = false;
-    for event in batch.drain(..) {
-        if event.is_low_priority() {
-            pending.push(event);
-        } else {
-            // Preserve arrival order: deferred events apply first
-            render |= flush_pending(app, pending);
-            render |= app.process_event(event);
-        }
-    }
-    render
-}
-
-fn flush_pending(app: &mut App, pending: &mut Vec<AppEvent>) -> bool {
+/// Apply events in order and report whether the batch needs an immediate draw.
+fn drain_batch(app: &mut App, batch: &mut Vec<AppEvent>, deferred_dirty: &mut bool) -> bool {
     let mut dirty = false;
-    for event in pending.drain(..) {
-        dirty |= app.process_event(event);
+    for event in batch.drain(..) {
+        let low_priority = event.is_low_priority();
+        let changed = app.process_event(event);
+        if low_priority {
+            *deferred_dirty |= changed;
+        } else {
+            dirty |= changed;
+        }
     }
     dirty
 }
 
-pub fn handle_input(sender: UnboundedSender<AppEvent>) -> JoinHandle<()> {
-    tokio::task::spawn_blocking(move || {
-        loop {
-            match event::read().unwrap() {
-                Event::Key(key) => {
-                    if key.kind != KeyEventKind::Press {
-                        continue;
-                    }
-                    if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT {
-                        match key.code {
-                            KeyCode::Char(c) => {
-                                sender.send(AppEvent::Character(c)).unwrap();
-                            }
-                            KeyCode::Tab => {
-                                sender.send(AppEvent::NextTab).unwrap();
-                            }
-                            KeyCode::BackTab => {
-                                sender.send(AppEvent::PreviousTab).unwrap();
-                            }
-                            KeyCode::Backspace => {
-                                sender.send(AppEvent::Backspace).unwrap();
-                            }
-                            KeyCode::Delete => {
-                                sender.send(AppEvent::Delete).unwrap();
-                            }
-                            KeyCode::Left => {
-                                sender.send(AppEvent::Left).unwrap();
-                            }
-                            KeyCode::Right => {
-                                sender.send(AppEvent::Right).unwrap();
-                            }
-                            KeyCode::Down => {
-                                sender.send(AppEvent::Down).unwrap();
-                            }
-                            KeyCode::Up => {
-                                sender.send(AppEvent::Up).unwrap();
-                            }
-                            KeyCode::Enter => {
-                                sender.send(AppEvent::Enter).unwrap();
-                            }
-                            _ => {}
-                        }
-                    } else {
-                        if key.modifiers.contains(KeyModifiers::ALT) {
-                            match key.code {
-                                KeyCode::Char('f') => {
-                                    sender.send(AppEvent::NextWord).unwrap();
-                                }
-                                KeyCode::Char('b') => {
-                                    sender.send(AppEvent::PreviousWord).unwrap();
-                                }
-                                KeyCode::Backspace => {
-                                    sender.send(AppEvent::DeleteWord).unwrap();
-                                }
-                                _ => {}
-                            }
-                        }
-                        if key.modifiers.contains(KeyModifiers::CONTROL) {
-                            match key.code {
-                                KeyCode::Char('c') => {
-                                    sender.send(AppEvent::Kill).unwrap();
-                                    return;
-                                }
-                                KeyCode::Char('a') => {
-                                    sender.send(AppEvent::CursorBeginning).unwrap();
-                                }
-                                KeyCode::Char('e') => {
-                                    sender.send(AppEvent::CursorEnd).unwrap();
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                Event::Resize(_, _) => {
-                    sender.send(AppEvent::Nothing).unwrap();
-                }
-                _ => {}
-            }
+fn terminal_event_to_app_event(event: Event) -> Option<AppEvent> {
+    let key = match event {
+        Event::Resize(_, _) => return Some(AppEvent::Nothing),
+        Event::Key(key) if key.kind == KeyEventKind::Press => key,
+        _ => return None,
+    };
+    if key.modifiers.is_empty() || key.modifiers == KeyModifiers::SHIFT {
+        return Some(match key.code {
+            KeyCode::Char(c) => AppEvent::Character(c),
+            KeyCode::Tab => AppEvent::NextTab,
+            KeyCode::BackTab => AppEvent::PreviousTab,
+            KeyCode::Backspace => AppEvent::Backspace,
+            KeyCode::Delete => AppEvent::Delete,
+            KeyCode::Left => AppEvent::Left,
+            KeyCode::Right => AppEvent::Right,
+            KeyCode::Down => AppEvent::Down,
+            KeyCode::Up => AppEvent::Up,
+            KeyCode::Enter => AppEvent::Enter,
+            _ => return None,
+        });
+    }
+    match key.code {
+        KeyCode::Char('f') if key.modifiers.contains(KeyModifiers::ALT) => Some(AppEvent::NextWord),
+        KeyCode::Char('b') if key.modifiers.contains(KeyModifiers::ALT) => {
+            Some(AppEvent::PreviousWord)
         }
-    })
+        KeyCode::Backspace if key.modifiers.contains(KeyModifiers::ALT) => {
+            Some(AppEvent::DeleteWord)
+        }
+        KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => Some(AppEvent::Kill),
+        KeyCode::Char('a') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            Some(AppEvent::CursorBeginning)
+        }
+        KeyCode::Char('e') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+            Some(AppEvent::CursorEnd)
+        }
+        _ => None,
+    }
 }
 
 pub fn restore_terminal(mut terminal: DefaultTerminal) -> Result<(), Box<dyn Error>> {
@@ -722,8 +678,7 @@ pub fn restore_terminal(mut terminal: DefaultTerminal) -> Result<(), Box<dyn Err
     Ok(())
 }
 
-/// Best-effort terminal restore when the render task handle is gone
-/// (aborted) and there is no `Terminal` object to work with.
+/// Best-effort restoration if the TUI service is dropped before normal cleanup.
 pub fn force_restore_terminal() {
     let _ = disable_raw_mode();
     let _ = execute!(io::stdout(), LeaveAlternateScreen);
@@ -778,57 +733,33 @@ pub async fn run_tui_service(
     let mut terminal = Terminal::new(backend).context("failed to create terminal")?;
     terminal.clear().context("failed to clear terminal")?;
 
-    let (app_event_sender, app_event_rx) = app_events;
-    let app = App::new(user_action_tx);
-    let mut render_handle = tokio::spawn(run_render_loop(app, terminal, app_event_rx));
-    app_event_sender
-        .send(AppEvent::Nothing)
-        .context("failed to kick first render")?;
-    app_event_sender
-        .send(AppEvent::SetServer(config.servers))
-        .context("failed to publish server list")?;
-    if let Some(room) = config.room {
-        app_event_sender
-            .send(AppEvent::SetRoom(room))
-            .context("failed to publish room")?;
-    }
-    if let Some(display_name) = config.display_name {
-        app_event_sender
-            .send(AppEvent::SetOwnDisplayName(display_name))
-            .context("failed to publish display name")?;
-    }
+    let app = App {
+        servers: config.servers,
+        room: config.room,
+        own_display_name: config.display_name,
+        ..App::new(user_action_tx)
+    };
 
-    // Detached input thread
-    let _input_handle = handle_input(app_event_sender.clone());
-
-    let shutdown: anyhow::Result<DefaultTerminal> = tokio::select! {
+    // Dropping the render loop also stops input before restoring the terminal.
+    let result = tokio::select! {
         biased;
-        render_result = &mut render_handle => {
+        _ = token.cancelled() => Ok(()),
+        result = run_render_loop(app, &mut terminal, app_events) => {
             token.cancel();
-            render_result.context("TUI render task failed")
-        }
-        _ = token.cancelled() => {
-            let _ = app_event_sender.send(AppEvent::Kill);
-            (&mut render_handle)
-                .await
-                .context("TUI render task failed")
+            result
         }
     };
 
-    // Disarming guard to handle nominal shutdown.
-    guard.disarm();
-
-    match shutdown {
-        Ok(terminal) => {
-            restore_terminal(terminal)
-                .map_err(|error| anyhow::anyhow!("failed to restore terminal: {error}"))?;
-            Ok(())
-        }
-        Err(error) => {
-            force_restore_terminal();
-            Err(error)
-        }
+    if let Err(error) = restore_terminal(terminal) {
+        return match result {
+            Err(original) => {
+                Err(original.context(format!("Terminal restoration also failed: {error}")))
+            }
+            Ok(()) => Err(anyhow::anyhow!("failed to restore terminal: {error}")),
+        };
     }
+    guard.disarm();
+    result
 }
 
 fn add_in_bounds(value: usize, min: usize, max: usize, delta: isize) -> usize {
@@ -851,6 +782,25 @@ mod render_scaling_tests {
 
     const TICKS: usize = 100;
     const HI_PRI_AT: [usize; 5] = [10, 30, 50, 70, 90];
+
+    #[test]
+    fn input_during_backend_shutdown_is_safe() {
+        use crossterm::event::KeyEvent;
+
+        let (tx, rx) = unbounded_channel();
+        let mut app = App::new(tx);
+        drop(rx);
+        for code in [
+            KeyCode::Char('m'),
+            KeyCode::Tab,
+            KeyCode::Char('x'),
+            KeyCode::Enter,
+        ] {
+            let key = KeyEvent::new(code, KeyModifiers::NONE);
+            app.process_event(terminal_event_to_app_event(Event::Key(key)).unwrap());
+        }
+        assert_eq!(app.tab_index, TAB_IDX_CHAT);
+    }
 
     fn test_terminal() -> Terminal<TestBackend> {
         Terminal::new(TestBackend::new(80, 24)).expect("test terminal")
@@ -887,23 +837,22 @@ mod render_scaling_tests {
         peer_ids: &[String],
     ) -> usize {
         let mut draws = 0;
-        let mut pending: Vec<AppEvent> = Vec::new();
+        let mut deferred_dirty = false;
         let mut batch = Vec::new();
         for tick in 0..TICKS {
-            batch.clear();
+            // Deliver each peer update separately between ticks.
             for (p, id) in peer_ids.iter().enumerate() {
                 batch.push(AppEvent::Loudness(id.clone(), level_for(tick, p)));
+                assert!(!drain_batch(app, &mut batch, &mut deferred_dirty));
             }
             if HI_PRI_AT.contains(&tick) {
                 batch.push(AppEvent::Nothing);
             }
-            if drain_batch(app, &mut batch, &mut pending) {
+            let immediate = drain_batch(app, &mut batch, &mut deferred_dirty);
+            if immediate || deferred_dirty {
                 app.render(terminal).expect("render");
                 draws += 1;
-            }
-            if flush_pending(app, &mut pending) {
-                app.render(terminal).expect("render");
-                draws += 1;
+                deferred_dirty = false;
             }
         }
         draws
@@ -920,15 +869,26 @@ mod render_scaling_tests {
                 continue;
             }
             assert!(
-                draws <= TICKS + HI_PRI_AT.len(),
-                "N={count}: {draws} draws exceed tick + hi-pri budget"
-            );
-            let old_behavior = count * TICKS + HI_PRI_AT.len();
-            assert!(
-                draws < old_behavior,
-                "N={count}: {draws} draws show no coalescing vs {old_behavior} before"
+                draws <= TICKS,
+                "N={count}: {draws} draws exceed tick budget"
             );
         }
+    }
+
+    #[test]
+    fn ineffective_input_does_not_trigger_a_deferred_draw() {
+        let (mut app, ids) = test_app_with_peers(1);
+        let mut deferred_dirty = false;
+        let mut batch = vec![AppEvent::Loudness(ids[0].clone(), 0.9)];
+        assert!(!drain_batch(&mut app, &mut batch, &mut deferred_dirty));
+        assert_eq!(app.peers[&ids[0]].loudness, 0.9);
+
+        batch.push(AppEvent::Character('x'));
+        assert!(!drain_batch(&mut app, &mut batch, &mut deferred_dirty));
+        assert!(deferred_dirty);
+
+        batch.push(AppEvent::NextTab);
+        assert!(drain_batch(&mut app, &mut batch, &mut deferred_dirty));
     }
 
     #[test]
