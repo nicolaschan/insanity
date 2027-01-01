@@ -16,7 +16,8 @@ path = "src/main.rs"
 [dependencies]
 insanity-core = { path = "../insanity-core" }
 anyhow = "1.0.82"
-crossterm = "0.29"
+crossterm = { version = "0.29", features = ["event-stream"] }
+futures-util = "0.3"
 tokio = { version = "1.16.1", features = [
     "sync",
     "rt",
